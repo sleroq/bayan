@@ -9,13 +9,23 @@ import (
 
 func TestParseExportCompleteAndTruncated(t *testing.T) {
 	complete := `{"name":"Chat","type":"private_group","id":-42,"messages":[{"id":1,"photo":"photos/a.jpg"}]}`
-	for _, input := range []string{complete, strings.TrimSuffix(complete, "]}")} {
+	truncated := strings.TrimSuffix(complete, "]}")
+	for _, input := range []string{complete, strings.TrimSuffix(complete, "}"), truncated, truncated + "\n"} {
 		info, messages, err := parseExport(strings.NewReader(input))
 		if err != nil {
 			t.Fatalf("parse export: %v", err)
 		}
 		if info.Name != "Chat" || info.ID != -42 || messages[1].Photo != "photos/a.jpg" {
 			t.Fatalf("unexpected result: %#v %#v", info, messages)
+		}
+	}
+}
+
+func TestParseExportRejectsPartialMessages(t *testing.T) {
+	const prefix = `{"messages":[{"id":1}`
+	for _, suffix := range []string{`,`, `,{`, `,{"id":2`, `,{"id":2,"photo":"unfinished`, `,{"id":2]}`, `] ,"name":"unfinished`} {
+		if _, _, err := parseExport(strings.NewReader(prefix + suffix)); err == nil {
+			t.Errorf("accepted incomplete export ending in %q", suffix)
 		}
 	}
 }

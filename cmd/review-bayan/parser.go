@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,6 +89,9 @@ func parseExport(r io.Reader) (exportInfo, map[int64]message, error) {
 	for dec.More() {
 		keyToken, err := dec.Token()
 		if err != nil {
+			if missingExportClose(dec, err) {
+				return info, messages, nil
+			}
 			return info, nil, err
 		}
 		key := keyToken.(string)
@@ -127,6 +131,9 @@ func decodeMessages(dec *json.Decoder, messages map[int64]message) error {
 	for dec.More() {
 		var msg message
 		if err := dec.Decode(&msg); err != nil {
+			if missingExportClose(dec, err) {
+				return nil
+			}
 			return err
 		}
 		messages[msg.ID] = msg
@@ -136,6 +143,17 @@ func decodeMessages(dec *json.Decoder, messages map[int64]message) error {
 		return nil
 	}
 	return err
+}
+
+// Go 1.27's JSON decoder reports missing closing delimiters as a syntax
+// error after More returns true. Never ignore a comma or a partial value.
+func missingExportClose(dec *json.Decoder, err error) bool {
+	var syntax *json.SyntaxError
+	if !errors.As(err, &syntax) {
+		return false
+	}
+	remaining, err := io.ReadAll(dec.Buffered())
+	return err == nil && len(bytes.Trim(remaining, " \t\r\n")) == 0
 }
 
 func pairCases(backup string, info exportInfo, messages map[int64]message) []reviewCase {

@@ -462,31 +462,38 @@ func (b *bayanBot) withVideoFrames(ctx context.Context, api *bot.Bot, video *mod
 		return err
 	}
 
-	// Extract scenes from video
-	command := exec.Command(
-		"ffmpeg",
+	files, err := extractVideoFrames(ctx, fileName, dirName)
+	if err != nil {
+		return err
+	}
+	return process(dirName, files)
+}
+
+func extractVideoFrames(ctx context.Context, fileName, dirName string) ([]os.DirEntry, error) {
+	command := exec.CommandContext(ctx, "ffmpeg",
+		"-loglevel", "error",
 		"-i", fileName,
-		"-vf", "select=gt(scene,0.2)",
-		"-vsync", "vfr",
+		"-fps_mode", "vfr",
 		"-vf", "fps=1",
 		dirName+"/out%d.jpg",
 	)
-	err = command.Run()
-	if err != nil {
-		return fmt.Errorf("failed to extract scenes from video: %w", err)
+	if _, err := command.Output(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			return nil, fmt.Errorf("failed to extract video frames: %w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return nil, fmt.Errorf("failed to extract video frames: %w", err)
 	}
 
-	// Get frames count
+	// Stored hashes depend on lexical order, including the original MP4.
 	files, err := os.ReadDir(dirName)
 	if err != nil {
-		return fmt.Errorf("failed to read dir: %w", err)
+		return nil, fmt.Errorf("failed to read dir: %w", err)
 	}
-
 	if len(files) < 4 {
-		return errors.New("not enough frames")
+		return nil, errors.New("not enough frames")
 	}
-
-	return process(dirName, files)
+	return files, nil
 }
 
 func averageVideoHashDistance(left, right *storage.VideoHashes) (int, error) {
