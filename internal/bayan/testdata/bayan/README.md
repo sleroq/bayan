@@ -26,11 +26,9 @@ the video to JPEG.
 Run the corpus with:
 
 ```sh
-go test -v ./internal/bayan -run TestBayanDetectionFromTelegramCases
+BAYAN_EVALUATE=1 go test -count=1 -v ./internal/bayan -run TestBayanDetectionFromTelegramCases
 ```
 
-Desired `duplicate` mismatches fail the suite. Desired `distinct` and
-`same-template` mismatches are historical false positives or an unsupported
-classification, so they execute and are reported as skipped subtests with their
-current hash distance. If detector behavior reaches their desired classification
-they pass without changing the manifest.
+Only duplicates should trigger replies. Missed duplicates, new false positives
+and stale entries in the encrypted known-failures.txt fail the suite. Release
+evaluation requires unlocked fixtures and also checks simulated thumbnails.

@@ -148,8 +148,7 @@ func decodeMessages(dec *json.Decoder, messages map[int64]message) error {
 // Go 1.27's JSON decoder reports missing closing delimiters as a syntax
 // error after More returns true. Never ignore a comma or a partial value.
 func missingExportClose(dec *json.Decoder, err error) bool {
-	var syntax *json.SyntaxError
-	if !errors.As(err, &syntax) {
+	if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
 		return false
 	}
 	remaining, err := io.ReadAll(dec.Buffered())

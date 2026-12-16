@@ -8,6 +8,7 @@ import (
 	"github.com/corona10/goimagehash"
 	"github.com/go-telegram/bot/models"
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/sleroq/bayan/internal/match"
 	"io"
 	"slices"
 	"sort"
@@ -23,8 +24,7 @@ type MessagePicture struct {
 	UserID   int
 	ChatID   int
 	SentDate time.Time
-	PHash    *goimagehash.ImageHash
-	DHash    *goimagehash.ImageHash
+	match.Picture
 }
 
 type VideoHashes struct {
@@ -109,6 +109,7 @@ type storedMessage struct {
 	Message
 	isVideo bool
 	pHash   []byte
+	picture match.Picture
 }
 
 func New(filepath string) (*Storage, error) {
@@ -234,7 +235,7 @@ func (s *Storage) BackfillBayanEvents() (int, error) {
 
 func (s *Storage) loadBackfillMessages() ([]storedMessage, error) {
 	rows, err := s.db.Query(`
-		select id, userId, chatId, sentDate, isVideo, pHash
+		select id, userId, chatId, sentDate, isVideo, pHash, dHash
 		from messages
 		order by chatId asc, id asc;
 	`)
@@ -245,9 +246,17 @@ func (s *Storage) loadBackfillMessages() ([]storedMessage, error) {
 	var messages []storedMessage
 	for rows.Next() {
 		var msg storedMessage
-		if err := rows.Scan(&msg.ID, &msg.UserID, &msg.ChatID, &msg.SentDate, &msg.isVideo, &msg.pHash); err != nil {
+		var dHash []byte
+		if err := rows.Scan(&msg.ID, &msg.UserID, &msg.ChatID, &msg.SentDate, &msg.isVideo, &msg.pHash, &dHash); err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("scanning message for bayan event backfill: %w", err)
+		}
+		if !msg.isVideo {
+			msg.picture, err = loadPicture(msg.pHash, dHash)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
 		}
 		messages = append(messages, msg)
 	}
@@ -279,19 +288,14 @@ func storedMessageHashDistance(current, candidate storedMessage) (int, error) {
 		return distance, nil
 	}
 
-	currentHash, err := goimagehash.LoadImageHash(bytes.NewReader(current.pHash))
+	score, err := match.Compare(current.picture, candidate.picture)
 	if err != nil {
-		return 0, fmt.Errorf("loading picture hash for bayan event backfill: %w", err)
+		return 0, err
 	}
-	candidateHash, err := goimagehash.LoadImageHash(bytes.NewReader(candidate.pHash))
-	if err != nil {
-		return 0, fmt.Errorf("loading candidate picture hash for bayan event backfill: %w", err)
+	if !score.Duplicate() {
+		return 10, nil
 	}
-	distance, err := currentHash.Distance(candidateHash)
-	if err != nil {
-		return 0, fmt.Errorf("calculating picture distance for bayan event backfill: %w", err)
-	}
-	return distance, nil
+	return score.P, nil
 }
 
 func insertBayanEvent(insert *sql.Stmt, current, candidate storedMessage, distance int) (int, error) {
@@ -310,6 +314,8 @@ func insertBackfillEvents(insert *sql.Stmt, messages []storedMessage) (int, erro
 	previous := make(map[int][]storedMessage)
 	inserted := 0
 	for _, current := range messages {
+		var best storedMessage
+		bestDistance := 10
 		for _, candidate := range slices.Backward(previous[current.ChatID]) {
 			if candidate.isVideo != current.isVideo {
 				continue
@@ -320,18 +326,20 @@ func insertBackfillEvents(insert *sql.Stmt, messages []storedMessage) (int, erro
 				return 0, err
 			}
 
-			if distance >= 10 {
-				continue
+			if distance < bestDistance {
+				best, bestDistance = candidate, distance
 			}
-
-			count, err := insertBayanEvent(insert, current, candidate, distance)
+			if bestDistance == 0 {
+				break
+			}
+		}
+		if bestDistance < 10 {
+			count, err := insertBayanEvent(insert, current, best, bestDistance)
 			if err != nil {
 				return 0, err
 			}
 			inserted += count
-			break
 		}
-
 		previous[current.ChatID] = append(previous[current.ChatID], current)
 	}
 	return inserted, nil
@@ -358,15 +366,23 @@ func averageVideoHashDistance(a, b *VideoHashes) (int, error) {
 	return (distanceA + distanceB + distanceC + distanceD) / 4, nil
 }
 
-func (s *Storage) SaveMessagePicture(msg *models.Message, pHash *goimagehash.ImageHash, dHash *goimagehash.ImageHash) error {
+// Gob ignores unknown fields. Legacy readers still see a goimagehash dHash;
+// old rows decode with nil BandsV1 and use the two global hashes only.
+type pictureDetail struct {
+	Hash    uint64
+	Kind    goimagehash.Kind
+	BandsV1 []byte
+}
+
+func (s *Storage) SaveMessagePicture(msg *models.Message, pic match.Picture) error {
 	var pHashDump bytes.Buffer
-	err := pHash.Dump(&pHashDump)
+	err := pic.PHash.Dump(&pHashDump)
 	if err != nil {
 		return fmt.Errorf("dumping pHash: %w", err)
 	}
 
 	var dHashDump bytes.Buffer
-	err = dHash.Dump(&dHashDump)
+	err = gob.NewEncoder(&dHashDump).Encode(pictureDetail{pic.DHash.GetHash(), pic.DHash.GetKind(), pic.Bands})
 	if err != nil {
 		return fmt.Errorf("dumping dHash: %w", err)
 	}
@@ -406,7 +422,7 @@ func (s *Storage) SaveMessagePicture(msg *models.Message, pHash *goimagehash.Ima
 // FindMsgPictureFilter finds messages in the database and applies a filter to them.
 // The filter function should return the distance between the hashes, whether
 // the message is a match and an error if any.
-// The messages are sorted by distance in descending order.
+// Closest match first, newest message first on ties.
 // If limit is 0, all matches are returned.
 func (s *Storage) FindMsgPictureFilter(chatID int64, limit int, filter func(msg *MessagePicture) (dist int, ok bool, err error)) (messages []*SimilarMessage, err error) {
 	rows, err := s.db.Query(`
@@ -451,7 +467,7 @@ func scanPictureRows(rows *sql.Rows, limit int, filter func(msg *MessagePicture)
 			messages = append(messages, pictureSimilarMessage(*msg, dist))
 		}
 
-		if limit != 0 && len(messages) >= limit {
+		if limit == 1 && ok && dist == 0 {
 			break
 		}
 	}
@@ -459,12 +475,15 @@ func scanPictureRows(rows *sql.Rows, limit int, filter func(msg *MessagePicture)
 		return nil, fmt.Errorf("iterating picture rows: %w", err)
 	}
 
-	// Sort descending
-	sort.Slice(messages, func(i, j int) bool {
-		return messages[i].Distance > messages[j].Distance
-	})
+	return closest(messages, limit), nil
+}
 
-	return messages, nil
+func closest(messages []*SimilarMessage, limit int) []*SimilarMessage {
+	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Distance < messages[j].Distance })
+	if limit > 0 && len(messages) > limit {
+		return messages[:limit]
+	}
+	return messages
 }
 
 func scanPictureRow(rows *sql.Rows) (*MessagePicture, error) {
@@ -482,18 +501,20 @@ func scanPictureRow(rows *sql.Rows) (*MessagePicture, error) {
 		return nil, fmt.Errorf("scanning message: %w", err)
 	}
 
-	dHash, err := goimagehash.LoadImageHash(bytes.NewReader(dHashBytes))
-	if err != nil {
-		return nil, fmt.Errorf("loading dHash: %w", err)
-	}
-	pHash, err := goimagehash.LoadImageHash(bytes.NewReader(pHashBytes))
-	if err != nil {
-		return nil, fmt.Errorf("loading pHash: %w", err)
-	}
+	msg.Picture, err = loadPicture(pHashBytes, dHashBytes)
+	return &msg, err
+}
 
-	msg.PHash = pHash
-	msg.DHash = dHash
-	return &msg, nil
+func loadPicture(pHashBytes, dHashBytes []byte) (match.Picture, error) {
+	var detail pictureDetail
+	if err := gob.NewDecoder(bytes.NewReader(dHashBytes)).Decode(&detail); err != nil {
+		return match.Picture{}, fmt.Errorf("loading dHash: %w", err)
+	}
+	p, err := goimagehash.LoadImageHash(bytes.NewReader(pHashBytes))
+	if err != nil {
+		return match.Picture{}, fmt.Errorf("loading pHash: %w", err)
+	}
+	return match.Picture{PHash: p, DHash: goimagehash.NewImageHash(detail.Hash, detail.Kind), Bands: detail.BandsV1}, nil
 }
 
 func pictureSimilarMessage(msg MessagePicture, distance int) *SimilarMessage {
@@ -600,7 +621,7 @@ func scanVideoRows(rows *sql.Rows, limit int, filter func(msg *MessageVideo) (di
 			messages = append(messages, similarMessage(msg.Msg, dist))
 		}
 
-		if limit != 0 && len(messages) >= limit {
+		if limit == 1 && ok && dist == 0 {
 			break
 		}
 	}
@@ -608,12 +629,7 @@ func scanVideoRows(rows *sql.Rows, limit int, filter func(msg *MessageVideo) (di
 		return nil, fmt.Errorf("iterating video rows: %w", err)
 	}
 
-	// Sort descending
-	sort.Slice(messages, func(i, j int) bool {
-		return messages[i].Distance > messages[j].Distance
-	})
-
-	return messages, nil
+	return closest(messages, limit), nil
 }
 
 func scanVideoRow(rows *sql.Rows) (*MessageVideo, error) {
