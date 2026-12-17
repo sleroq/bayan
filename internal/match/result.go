@@ -21,32 +21,43 @@ func Video(distance int) Result {
 }
 
 func (d Distance) Automatic() Result {
-	switch {
-	case d.Duplicate():
-		return Result{Kind: Duplicate, Distance: d.P}
-	case d.Related && !d.Distinct:
+	if d.P >= 10 || d.D >= 15 || d.Distinct {
+		return Result{}
+	}
+	if d.Related {
 		return Result{Kind: Related, Distance: d.P}
-	default:
-		return Result{}
 	}
+	return Result{Kind: Duplicate, Distance: d.P}
 }
 
-// Comparison keeps the broader dHash search and ranks every hit on the same scale.
+// Comparison widens the perceptual gate slightly while still dropping distinct hits.
 func (d Distance) Comparison() Result {
-	if d.D >= 15 {
+	if d.P >= 14 || d.D >= 15 || d.Distinct {
 		return Result{}
 	}
-	kind := d.Automatic().Kind
-	if kind == "" {
-		kind = Similar
+	if auto := d.Automatic(); auto.Kind != "" {
+		return auto
 	}
-	return Result{Kind: kind, Distance: d.D}
+	return Result{Kind: Similar, Distance: d.P}
 }
 
-// Prefer an actual repost over a closer template. Visit newest first to break ties.
-func (r Result) PreferredTo(other Result) bool {
-	if r.Kind == other.Kind {
-		return r.Distance < other.Distance
+func kindRank(k Kind) int {
+	switch k {
+	case Duplicate:
+		return 3
+	case Related:
+		return 2
+	case Similar:
+		return 1
+	default:
+		return 0
 	}
-	return r.Kind == Duplicate || (r.Kind == Related && other.Kind == "")
+}
+
+// Prefer stronger match kinds, then closer perceptual distance. Visit newest first to break ties.
+func (r Result) PreferredTo(other Result) bool {
+	if ra, rb := kindRank(r.Kind), kindRank(other.Kind); ra != rb {
+		return ra > rb
+	}
+	return r.Distance < other.Distance
 }

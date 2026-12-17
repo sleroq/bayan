@@ -652,7 +652,9 @@ func closest(messages []*SimilarMessage, mode SearchMode) []*SimilarMessage {
 		return []*SimilarMessage{best}
 	}
 	// Rows arrive newest first. Stable sorting preserves that order for ties.
-	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Distance < messages[j].Distance })
+	sort.SliceStable(messages, func(i, j int) bool {
+		return messages[i].PreferredTo(messages[j].Result)
+	})
 	return messages
 }
 

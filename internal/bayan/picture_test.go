@@ -120,8 +120,8 @@ func TestPictureTextMismatch(t *testing.T) {
 		keypoints             []byte
 		automatic, comparison match.Result
 	}{
-		{"few matches", unrelatedKeypoints(t), match.Result{}, match.Result{Kind: match.Similar, Distance: 2}},
-		{"many matches", current.Keypoints, match.Result{Kind: match.Related, Distance: 1}, match.Result{Kind: match.Related, Distance: 2}},
+		{"few matches", unrelatedKeypoints(t), match.Result{}, match.Result{}},
+		{"many matches", current.Keypoints, match.Result{Kind: match.Related, Distance: 1}, match.Result{Kind: match.Related, Distance: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate.Keypoints = tc.keypoints
@@ -169,6 +169,7 @@ func TestAutomaticPictureMatch(t *testing.T) {
 		{"identical", 1, 0, 0, base.Bands, match.Duplicate, match.Duplicate},
 		{"legacy near match", 1, 0x1ff, 0x3fff, nil, match.Duplicate, match.Duplicate},
 		{"pHash boundary", 1, 0x3ff, 0, nil, "", match.Similar},
+		{"pHash too far for compare", 1, 0x3fff, 0, nil, "", ""},
 		{"dHash boundary", 1, 0, 0x7fff, nil, "", ""},
 		{"same global hashes with changed caption", 1, 0, 0, caption.Bands, match.Related, match.Related},
 		{"self", 42, 0, 0, nil, "", ""},

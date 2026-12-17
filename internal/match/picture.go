@@ -40,26 +40,31 @@ func Compare(a, b Picture) (Distance, error) {
 		return Distance{}, err
 	}
 	score := Distance{P: p, D: d}
-	if !score.Duplicate() {
+	if p >= 14 || d >= 15 {
 		return score, nil
 	}
+	return verifyCandidate(a, b, score), nil
+}
 
+func verifyCandidate(a, b Picture, score Distance) Distance {
 	inliers, _, dy, ok := matchKeypoints(a.Keypoints, b.Keypoints)
 	if !score.strongVisual(inliers) && textMismatch(a, b) {
 		score.Distinct = ok && inliers < 8
-		score.Related = !score.Distinct
-		return score, nil
+		score.Related = !score.Distinct && score.P < 10
+		return score
 	}
 	if ok && inliers < 6 {
 		score.Distinct = true
-		return score, nil
+		return score
 	}
-
+	if score.P >= 10 {
+		return score
+	}
 	if inliers < 10 {
 		dy = 0
 	}
 	score.Related = captionChanged(a.Bands, b.Bands, dy)
-	return score, nil
+	return score
 }
 
 func (d Distance) strongVisual(inliers int) bool {

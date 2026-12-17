@@ -118,7 +118,7 @@ func TestTemplateDoesNotHideDuplicate(t *testing.T) {
 	for _, hit := range all {
 		ids = append(ids, hit.Msg.ID)
 	}
-	if !reflect.DeepEqual(ids, []int{4, 2, 1, 3}) {
+	if !reflect.DeepEqual(ids, []int{2, 1, 3, 4}) {
 		t.Errorf("comparison order: %v", ids)
 	}
 }

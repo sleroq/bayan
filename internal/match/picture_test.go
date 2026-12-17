@@ -64,10 +64,10 @@ func TestComparePicture(t *testing.T) {
 			}
 
 			automatic := Result{Kind: tc.want, Distance: 2}
-			comparison := Result{Kind: tc.want, Distance: 3}
+			comparison := Result{Kind: tc.want, Distance: 2}
 			if d.Distinct {
 				automatic = Result{}
-				comparison.Kind = Similar
+				comparison = Result{}
 			}
 			if d.Automatic() != automatic || d.Comparison() != comparison {
 				t.Errorf("automatic=%+v comparison=%+v, want %+v and %+v", d.Automatic(), d.Comparison(), automatic, comparison)
@@ -170,5 +170,38 @@ func TestExtractKeypoints(t *testing.T) {
 	first, second := extractKeypoints(img), extractKeypoints(img)
 	if !bytes.Equal(first, second) || len(decodeKeypoints(first)) != maxKeypoints {
 		t.Fatal("expected deterministic features from both scales")
+	}
+}
+
+func TestComparisonFiltersUnrelatedHits(t *testing.T) {
+	a := Picture{
+		PHash:     goimagehash.NewImageHash(0, goimagehash.PHash),
+		DHash:     goimagehash.NewImageHash(0, goimagehash.DHash),
+		Keypoints: testFeatures(12),
+	}
+	for _, tc := range []struct {
+		name   string
+		p, d   uint64
+		points []byte
+		want   Result
+	}{
+		{"near pHash with keypoints", 0x7ff, 0x1f, testFeatures(8), Result{Kind: Similar, Distance: 11}},
+		{"near pHash rejected by keypoints", 0x7ff, 0x1f, testFeatures(5), Result{}},
+		{"unrelated pHash despite close dHash", 0x3fff, 0x1f, testFeatures(12), Result{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := Picture{
+				PHash:     goimagehash.NewImageHash(tc.p, goimagehash.PHash),
+				DHash:     goimagehash.NewImageHash(tc.d, goimagehash.DHash),
+				Keypoints: tc.points,
+			}
+			score, err := Compare(a, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := score.Comparison(); got != tc.want {
+				t.Fatalf("got %+v (score=%+v), want %+v", got, score, tc.want)
+			}
+		})
 	}
 }
