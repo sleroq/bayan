@@ -178,7 +178,7 @@ func (b *bayanBot) replyAlbum(ctx context.Context, api *bot.Bot, chatID int64, i
 		return b.replyMatch(ctx, api, msg, first.hit)
 	default:
 		b.tel.IncAlbumFlush("grouped")
-		_, err := b.sendComparison(ctx, api, msg, strings.Join(lines, "\n"))
+		_, err := b.sendReply(ctx, api, msg, strings.Join(lines, "\n"), nil)
 		return err
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,18 +24,35 @@ func (b *bayanBot) statsCmd(ctx context.Context, api *bot.Bot, update *models.Up
 }
 
 func (b *bayanBot) replyStats(ctx context.Context, api *bot.Bot, msg *models.Message) error {
-	stats, err := b.store.ChatStats(ctx, msg.Chat.ID, statsSince(msg.Text), 10)
+	stats, err := b.store.ChatStats(ctx, msg.Chat.ID, statsSince(msg.Text))
 	if err != nil {
 		return err
 	}
 
-	ids := make([]int, len(stats.TopUsers))
-	for i, user := range stats.TopUsers {
+	return b.replyResults(ctx, api, msg, replyID{}, results{stats: &stats})
+}
+
+func (b *bayanBot) statsText(ctx context.Context, api *bot.Bot, chatID int64, stats storage.ChatStats, p page) string {
+	users := stats.TopUsers
+	end := min(p.offset+pageSize, len(users))
+	if p.reverse {
+		users = slices.Clone(users[len(users)-end : len(users)-p.offset])
+		slices.Reverse(users)
+	} else {
+		users = users[p.offset:end]
+	}
+	ids := make([]int, len(users))
+	for i, user := range users {
 		ids[i] = user.UserID
 	}
-	names := b.senderNames(ctx, api, msg.Chat.ID, ids)
-	_, err = b.sendComparison(ctx, api, msg, formatStats(msg.Chat.ID, stats, names))
-	return err
+	names := b.senderNames(ctx, api, chatID, ids)
+	var text strings.Builder
+	if p.reverse {
+		text.WriteString("<b>Доля баянов по возрастанию:</b>\n")
+	}
+	text.WriteString(formatRanking(users, names, p.offset))
+	text.WriteString(formatTotals(chatID, stats))
+	return text.String()
 }
 
 func statsSince(text string) time.Time {
@@ -49,9 +67,8 @@ func statsSince(text string) time.Time {
 	return time.Time{}
 }
 
-func formatStats(chatID int64, stats storage.ChatStats, names map[int]string) string {
+func formatTotals(chatID int64, stats storage.ChatStats) string {
 	var text strings.Builder
-	text.WriteString(formatRanking(stats.TopUsers, names))
 	if len(stats.TopPosts) > 0 && stats.TopPosts[0].Count > 1 {
 		text.WriteString("\n\n<b>Самые повторяемые посты:</b>")
 		for i, post := range stats.TopPosts {
@@ -64,7 +81,7 @@ func formatStats(chatID int64, stats storage.ChatStats, names map[int]string) st
 	return text.String()
 }
 
-func formatRanking(users []storage.UserStat, names map[int]string) string {
+func formatRanking(users []storage.UserStat, names map[int]string, offset int) string {
 	if len(users) == 0 {
 		return fmt.Sprintf("Для рейтинга нужно от %d медиапостов и хотя бы один баян за период.", storage.MinStatsPosts)
 	}
@@ -74,7 +91,7 @@ func formatRanking(users []storage.UserStat, names map[int]string) string {
 		name := html.EscapeString(names[user.UserID])
 		percent := fmt.Sprintf("%.1f", 100*float64(user.Duplicates)/float64(user.Posts))
 		rows[i] = fmt.Sprintf(`%d. <a href="tg://user?id=%d">%s</a> — %s%% (%d/%d)`,
-			i+1, user.UserID, name, strings.TrimSuffix(percent, ".0"), user.Duplicates, user.Posts)
+			offset+i+1, user.UserID, name, strings.TrimSuffix(percent, ".0"), user.Duplicates, user.Posts)
 	}
 	return strings.Join(rows, "\n")
 }

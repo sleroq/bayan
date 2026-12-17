@@ -180,7 +180,7 @@ func TestAlbumSiblingExclusionAndShutdown(t *testing.T) {
 			b.processMessage(ctx, api, &models.Update{Message: second})
 			cancel()
 			b.albumWG.Wait()
-			stats, err := b.store.ChatStats(t.Context(), chat.ID, time.Time{}, 10)
+			stats, err := b.store.ChatStats(t.Context(), chat.ID, time.Time{})
 			if err != nil || replies != wantReplies || stats.Pictures != wantPictures || stats.Duplicates != 2*wantReplies {
 				t.Fatalf("replies=%d stats=%+v err=%v", replies, stats, err)
 			}

@@ -1097,7 +1097,7 @@ type ChatStats struct {
 	TopPosts                              []MatchedPostStat
 }
 
-func (s *Storage) ChatStats(ctx context.Context, chatID int64, since time.Time, topLimit int) (ChatStats, error) {
+func (s *Storage) ChatStats(ctx context.Context, chatID int64, since time.Time) (ChatStats, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ChatStats{}, err
@@ -1135,8 +1135,8 @@ func (s *Storage) ChatStats(ctx context.Context, chatID int64, since time.Time, 
 	where m.chatId = ? and m.sentDate >= ? and m.userId > 0
 	group by m.userId
 	having posts >= ? and bayans > 0
-	order by 1.0 * bayans / posts desc, posts desc, m.userId
-	limit ?`, append(args, chatID, since.Unix(), MinStatsPosts, max(topLimit, 0))...)
+	order by 1.0 * bayans / posts desc, posts desc, m.userId`,
+		append(args, chatID, since.Unix(), MinStatsPosts)...)
 	if err != nil {
 		return ChatStats{}, fmt.Errorf("querying top users: %w", err)
 	}

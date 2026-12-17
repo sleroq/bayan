@@ -46,6 +46,7 @@ type bayanBot struct {
 	tel            *telemetry.Telemetry
 	httpClient     *http.Client
 	senders        senderCache
+	pages          pageCache
 	albumMu        sync.Mutex
 	albums         map[albumKey]*album
 	recentAlbums   map[albumKey]recentAlbum
@@ -92,7 +93,7 @@ func (b *bayanBot) startCmd(ctx context.Context, api *bot.Bot, update *models.Up
 /blame — то же самое с ответом в чате.
 /stats — статистика за всё время. Добавь week или month для недели или месяца.`
 	b.handleUpdate(ctx, "start", func(ctx context.Context) error {
-		_, err := b.sendComparison(ctx, api, update.Message, help)
+		_, err := b.sendReply(ctx, api, update.Message, help, nil)
 		return err
 	})
 }
@@ -381,7 +382,7 @@ func (b *bayanBot) matchLabel(similar *storage.SimilarMessage) string {
 }
 
 func (b *bayanBot) replyMatch(ctx context.Context, api *bot.Bot, msg *models.Message, similar *storage.SimilarMessage) error {
-	_, err := b.sendComparison(ctx, api, msg, b.matchLabel(similar))
+	_, err := b.sendReply(ctx, api, msg, b.matchLabel(similar), nil)
 	return err
 }
 
@@ -427,24 +428,24 @@ func (b *bayanBot) compare(ctx context.Context, api *bot.Bot, msg *models.Messag
 		if target != nil && target.Story != nil {
 			text = "Дуров не дает мне работать со сторисами"
 		}
-		_, err := b.sendComparison(ctx, api, msg, text)
+		_, err := b.sendReply(ctx, api, msg, text, nil)
 		return err
 	}
 
-	pendingID, err := b.acknowledgeComparison(ctx, api, msg)
+	pending, err := b.acknowledgeComparison(ctx, api, msg)
 	if err != nil {
 		return err
 	}
 	hits, err := b.compareMedia(ctx, api, msg)
 	if err != nil {
-		if pendingID != 0 {
-			if editErr := b.editComparison(ctx, api, msg, pendingID, "Не удалось сравнить"); editErr != nil {
+		if pending.messageID != 0 {
+			if editErr := b.editReply(ctx, api, pending, "Не удалось сравнить", nil); editErr != nil {
 				b.logger.With(b.tel.TraceFields(ctx)...).Error("failed to edit comparison", zap.Error(editErr))
 			}
 		}
 		return err
 	}
-	return b.replyComparison(ctx, api, msg, pendingID, hits)
+	return b.replyResults(ctx, api, msg, pending, results{hits: hits})
 }
 
 func (b *bayanBot) compareMedia(ctx context.Context, api *bot.Bot, msg *models.Message) ([]*storage.SimilarMessage, error) {
@@ -673,6 +674,7 @@ func Run(ctx context.Context, token string, store *storage.Storage, logger *zap.
 		commandHandler("compare", bayanBot.compareCmd),
 		commandHandler("blame", bayanBot.compareCmd),
 		commandHandler("stats", bayanBot.statsCmd),
+		bot.WithCallbackQueryDataHandler(pagePrefix, bot.MatchTypePrefix, bayanBot.pageCallback),
 	}
 
 	b, err := bot.New(token, opts...)

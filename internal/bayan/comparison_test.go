@@ -85,10 +85,10 @@ func TestReplyComparison(t *testing.T) {
 	}
 
 	b := bayanBot{showSimilarity: true}
-	if err := b.replyComparison(t.Context(), api, msg, 0, hits); err != nil {
+	if err := b.replyResults(t.Context(), api, msg, replyID{}, results{hits: hits}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.replyComparison(t.Context(), api, msg, 0, nil); err != nil {
+	if err := b.replyResults(t.Context(), api, msg, replyID{}, results{}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -156,7 +156,7 @@ func TestStoredBeforeFailedReply(t *testing.T) {
 		msg := &models.Message{ID: id, Chat: models.Chat{ID: -123}, Photo: []models.PhotoSize{{FileID: "png"}}}
 		b.processMessage(ctx, api, &models.Update{Message: msg})
 	}
-	stats, err := b.store.ChatStats(ctx, -123, time.Time{}, 10)
+	stats, err := b.store.ChatStats(ctx, -123, time.Time{})
 	if err != nil || stats.Pictures != 2 || stats.Duplicates != 1 || replies != 1 {
 		t.Fatalf("replies=%d stats=%+v err=%v", replies, stats, err)
 	}

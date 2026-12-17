@@ -781,10 +781,10 @@ func TestChatStatsRankings(t *testing.T) {
 
 	want := ChatStats{
 		Pictures: 161, Duplicates: 8, Related: 1,
-		TopUsers: []UserStat{{9, 2, 40}, {4, 1, 20}, {5, 1, 20}, {8, 2, 41}},
+		TopUsers: []UserStat{{9, 2, 40}, {4, 1, 20}, {5, 1, 20}, {8, 2, 41}, {6, 1, 21}},
 		TopPosts: []MatchedPostStat{{10, 2}, {15, 1}, {14, 1}, {13, 1}, {12, 1}},
 	}
-	got, err := s.ChatStats(t.Context(), 1, time.Time{}, 4)
+	got, err := s.ChatStats(t.Context(), 1, time.Time{})
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("ChatStats: got %+v, %v; want %+v", got, err, want)
 	}
@@ -830,7 +830,7 @@ func TestChatStatsEventTimes(t *testing.T) {
 		{live.Add(time.Nanosecond), 0, 0, nil},
 	} {
 		want := ChatStats{Pictures: 3, Videos: 1, Duplicates: tc.duplicates, Related: tc.related, TopPosts: tc.posts}
-		got, err := s.ChatStats(t.Context(), 1, tc.since, 2)
+		got, err := s.ChatStats(t.Context(), 1, tc.since)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("since %v: got %+v, %v; want %+v", tc.since, got, err, want)
 		}

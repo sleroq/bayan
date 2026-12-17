@@ -14,21 +14,26 @@ import (
 	"github.com/sleroq/bayan/internal/storage"
 )
 
-func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, similar []*storage.SimilarMessage) error {
-	var text strings.Builder
-	shown := min(len(similar), 10)
-	if shown == 0 {
-		text.WriteString("Похожих постов не видел")
-	} else if shown < len(similar) {
-		fmt.Fprintf(&text, "Показано %d из %d:\n", shown, len(similar))
+func (b *bayanBot) comparisonText(ctx context.Context, api *bot.Bot, chatID int64, hits []*storage.SimilarMessage, offset int) string {
+	if len(hits) == 0 {
+		return "Похожих постов не видел"
 	}
-
-	ids := make([]int, shown)
-	for i, hit := range similar[:shown] {
+	var text strings.Builder
+	end := min(offset+pageSize, len(hits))
+	if len(hits) > pageSize {
+		text.WriteString("Показано ")
+		if offset > 0 && end > offset+1 {
+			fmt.Fprintf(&text, "%d–", offset+1)
+		}
+		fmt.Fprintf(&text, "%d из %d:\n", end, len(hits))
+	}
+	hits = hits[offset:end]
+	ids := make([]int, len(hits))
+	for i, hit := range hits {
 		ids[i] = hit.Msg.UserID
 	}
-	names := b.senderNames(ctx, api, msg.Chat.ID, ids)
-	for _, hit := range similar[:shown] {
+	names := b.senderNames(ctx, api, chatID, ids)
+	for _, hit := range hits {
 		m := hit.Msg
 		name := names[m.UserID]
 
@@ -45,30 +50,18 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 		text.WriteByte('\n')
 	}
 
-	result := strings.TrimSuffix(text.String(), "\n")
-	if pendingID != 0 {
-		return b.editComparison(ctx, api, msg, pendingID, result)
-	}
-	_, err := b.sendComparison(ctx, api, msg, result)
-	return err
+	return strings.TrimSuffix(text.String(), "\n")
 }
 
 // Telegram allows only 15 seconds to reply to an ephemeral command.
-func (b *bayanBot) acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Message) (int, error) {
+func (b *bayanBot) acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Message) (replyID, error) {
 	if msg.EphemeralMessageID == 0 {
-		return 0, nil
+		return replyID{}, nil
 	}
-	pending, err := b.sendComparison(ctx, api, msg, "Сравниваю…")
-	if err != nil {
-		return 0, err
-	}
-	if pending.EphemeralMessageID == 0 {
-		return 0, fmt.Errorf("missing ephemeral comparison reply ID")
-	}
-	return pending.EphemeralMessageID, nil
+	return b.sendReply(ctx, api, msg, "Сравниваю…", nil)
 }
 
-func (b *bayanBot) sendComparison(ctx context.Context, api *bot.Bot, msg *models.Message, text string) (*models.Message, error) {
+func (b *bayanBot) sendReply(ctx context.Context, api *bot.Bot, msg *models.Message, text string, keyboard *models.InlineKeyboardMarkup) (replyID, error) {
 	ctx, done := b.stage(ctx, "reply")
 	defer done()
 	params := &bot.SendMessageParams{
@@ -79,20 +72,47 @@ func (b *bayanBot) sendComparison(ctx context.Context, api *bot.Bot, msg *models
 		LinkPreviewOptions:  &models.LinkPreviewOptions{IsDisabled: new(true)},
 		DisableNotification: true,
 	}
+	if keyboard != nil {
+		params.ReplyMarkup = keyboard
+	}
 	if msg.EphemeralMessageID != 0 {
 		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: msg.From.ID}
 		params.ReplyParameters = &models.ReplyParameters{EphemeralMessageID: msg.EphemeralMessageID}
 	}
-	return api.SendMessage(ctx, params)
+	reply, err := api.SendMessage(ctx, params)
+	if err != nil {
+		return replyID{}, err
+	}
+	id := replyID{chatID: msg.Chat.ID, messageID: reply.ID}
+	if msg.EphemeralMessageID != 0 {
+		if reply.EphemeralMessageID == 0 {
+			return replyID{}, fmt.Errorf("missing ephemeral reply ID")
+		}
+		id.messageID = reply.EphemeralMessageID
+		id.receiver = msg.From.ID
+	}
+	return id, nil
 }
 
-func (b *bayanBot) editComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, text string) error {
+func (b *bayanBot) editReply(ctx context.Context, api *bot.Bot, id replyID, text string, keyboard *models.InlineKeyboardMarkup) error {
 	ctx, done := b.stage(ctx, "reply")
 	defer done()
+	if id.receiver == 0 {
+		_, err := api.EditMessageText(ctx, &bot.EditMessageTextParams{
+			ChatID:             id.chatID,
+			MessageID:          id.messageID,
+			Text:               text,
+			ParseMode:          models.ParseModeHTML,
+			LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
+			ReplyMarkup:        keyboard,
+		})
+		return err
+	}
 	_, err := api.EditEphemeralMessageText(ctx, &bot.EditEphemeralMessageTextParams{
-		ChatID:             msg.Chat.ID,
-		ReceiverUserID:     msg.From.ID,
-		EphemeralMessageID: pendingID,
+		ChatID:             id.chatID,
+		ReceiverUserID:     id.receiver,
+		EphemeralMessageID: id.messageID,
+		ReplyMarkup:        keyboard,
 		Text:               text,
 		ParseMode:          models.ParseModeHTML,
 		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
