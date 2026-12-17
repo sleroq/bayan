@@ -168,7 +168,7 @@ func TestAutomaticPictureMatch(t *testing.T) {
 	}{
 		{"identical", 1, 0, 0, base.Bands, match.Duplicate, match.Duplicate},
 		{"legacy near match", 1, 0x1ff, 0x3fff, nil, match.Duplicate, match.Duplicate},
-		{"pHash boundary", 1, 0x3ff, 0, nil, "", match.Similar},
+		{"pHash boundary", 1, 0x3ff, 0, nil, "", ""},
 		{"pHash too far for compare", 1, 0x3fff, 0, nil, "", ""},
 		{"dHash boundary", 1, 0, 0x7fff, nil, "", ""},
 		{"same global hashes with changed caption", 1, 0, 0, caption.Bands, match.Related, match.Related},

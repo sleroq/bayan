@@ -58,6 +58,8 @@ func verifyCandidate(a, b Picture, score Distance) Distance {
 		return score
 	}
 	if score.P >= 10 {
+		// Only surface looser /compare hits when local keypoints confirm overlap.
+		score.Distinct = !ok
 		return score
 	}
 	if inliers < 10 {
