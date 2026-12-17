@@ -129,16 +129,41 @@ func TestPictureTextMismatch(t *testing.T) {
 			if err != nil || score.Distinct != (tc.automatic == match.Result{}) {
 				t.Fatalf("unexpected verdict: %+v, err=%v", score, err)
 			}
-			auto, err := pictureMatchFilter(current, 42, storage.BestAutomatic)(candidate)
-			if err != nil || auto != tc.automatic {
-				t.Fatalf("automatic: %+v, err=%v, want %+v", auto, err, tc.automatic)
-			}
-			compare, err := pictureMatchFilter(current, 42, storage.AllSimilar)(candidate)
-			if err != nil || compare != tc.comparison {
-				t.Fatalf("compare: %+v, err=%v, want %+v", compare, err, tc.comparison)
+			auto, compare := pictureResults(t, current, candidate)
+			if auto != tc.automatic || compare != tc.comparison {
+				t.Fatalf("automatic: %+v, compare: %+v, want %+v and %+v", auto, compare, tc.automatic, tc.comparison)
 			}
 		})
 	}
+}
+
+func testStore(t *testing.T) *storage.Storage {
+	t.Helper()
+	s, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func pictureResults(t *testing.T, pic match.Picture, candidate *storage.MessagePicture) (match.Result, match.Result) {
+	t.Helper()
+	b := bayanBot{store: testStore(t)}
+	if err := b.store.SaveMessagePicture(&models.Message{ID: candidate.ID}, candidate.Picture); err != nil {
+		t.Fatal(err)
+	}
+	find := func(mode storage.SearchMode) match.Result {
+		hits, err := b.findPictures(t.Context(), &models.Message{ID: 42}, pic, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) == 0 {
+			return match.Result{}
+		}
+		return hits[0].Result
+	}
+	return find(storage.BestAutomatic), find(storage.AllSimilar)
 }
 
 func TestAutomaticPictureMatch(t *testing.T) {
@@ -157,8 +182,6 @@ func TestAutomaticPictureMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	auto := pictureMatchFilter(base, 42, storage.BestAutomatic)
-	compare := pictureMatchFilter(base, 42, storage.AllSimilar)
 	for _, tc := range []struct {
 		name                  string
 		id                    int
@@ -181,13 +204,9 @@ func TestAutomaticPictureMatch(t *testing.T) {
 				DHash: goimagehash.NewImageHash(base.DHash.GetHash()^tc.d, goimagehash.DHash),
 				Bands: tc.bands,
 			}}
-			hit, err := auto(candidate)
-			if err != nil || hit.Kind != tc.automatic {
-				t.Fatalf("automatic: %+v, err=%v, want %q", hit, err, tc.automatic)
-			}
-			hit, err = compare(candidate)
-			if err != nil || hit.Kind != tc.comparison {
-				t.Fatalf("compare: %+v, err=%v, want %q", hit, err, tc.comparison)
+			auto, compare := pictureResults(t, base, candidate)
+			if auto.Kind != tc.automatic || compare.Kind != tc.comparison {
+				t.Fatalf("automatic: %+v, compare: %+v, want %q and %q", auto, compare, tc.automatic, tc.comparison)
 			}
 		})
 	}

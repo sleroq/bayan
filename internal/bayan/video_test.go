@@ -7,7 +7,28 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/corona10/goimagehash"
+	"github.com/sleroq/bayan/internal/storage"
 )
+
+func averageVideoHashDistance(left, right *storage.VideoHashes) (int, error) {
+	pairs := [][2]*goimagehash.ImageHash{
+		{left.FrameA, right.FrameA},
+		{left.FrameB, right.FrameB},
+		{left.FrameC, right.FrameC},
+		{left.FrameD, right.FrameD},
+	}
+	distance := 0
+	for _, pair := range pairs {
+		frameDistance, err := pair[0].Distance(pair[1])
+		if err != nil {
+			return 0, err
+		}
+		distance += frameDistance
+	}
+	return distance / 4, nil
+}
 
 func TestExtractVideoFrames(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {

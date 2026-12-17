@@ -2,14 +2,20 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
+	"net/url"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/corona10/goimagehash"
@@ -115,13 +121,41 @@ type storedMessage struct {
 	picture match.Picture
 }
 
-func New(filepath string) (*Storage, error) {
-	db, err := sql.Open("sqlite3", filepath)
+func New(path string) (*Storage, error) {
+	dsn := path
+	if path != ":memory:" {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolving database path: %w", err)
+		}
+		dsn = (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String()
+	}
+	// The driver applies these settings on every connection in the pool.
+	db, err := sql.Open("sqlite3", dsn+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=ON")
 	if err != nil {
 		return nil, fmt.Errorf("opening sqlite database: %w", err)
 	}
+	if path == ":memory:" {
+		// Each connection would otherwise have its own empty database.
+		db.SetMaxOpenConns(1)
+	}
+	if err := initSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Storage{db}, nil
+}
 
-	_, err = db.Exec(`
+func (s *Storage) Close() error {
+	return s.db.Close()
+}
+
+func (s *Storage) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+func initSchema(db *sql.DB) error {
+	_, err := db.Exec(`
 		create table if not exists messages (
 			id integer not null,
 			userId integer not null,
@@ -134,7 +168,7 @@ func New(filepath string) (*Storage, error) {
 		);
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("creating messages table: %w", err)
+		return fmt.Errorf("creating messages table: %w", err)
 	}
 
 	_, err = db.Exec(`
@@ -149,32 +183,35 @@ func New(filepath string) (*Storage, error) {
 		);
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("creating bayan_events table: %w", err)
+		return fmt.Errorf("creating bayan_events table: %w", err)
 	}
 
 	_, err = db.Exec(`
 		create index if not exists idx_bayan_events_chat_user on bayan_events (chatId, userId);
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("creating bayan_events chat user index: %w", err)
+		return fmt.Errorf("creating bayan_events chat user index: %w", err)
 	}
 
 	_, err = db.Exec(`
 		create index if not exists idx_bayan_events_chat_created_at on bayan_events (chatId, createdAt);
 	`)
 	if err != nil {
-		return nil, fmt.Errorf("creating bayan_events chat createdAt index: %w", err)
+		return fmt.Errorf("creating bayan_events chat createdAt index: %w", err)
 	}
 
 	if err := ensurePictureColumns(db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrating message pictures: %w", err)
+		return fmt.Errorf("migrating message pictures: %w", err)
+	}
+	_, err = db.Exec(`create index if not exists idx_messages_chat_video_id
+		on messages (chatId, isVideo, id desc, pHashInt, dHashInt)`)
+	if err != nil {
+		return fmt.Errorf("creating message search index: %w", err)
 	}
 	if err := ensureEventKind(db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrating bayan events: %w", err)
+		return fmt.Errorf("migrating bayan events: %w", err)
 	}
-	return &Storage{db}, nil
+	return nil
 }
 
 func ensurePictureColumns(db *sql.DB) error {
@@ -418,7 +455,7 @@ func bestPrevious(current storedMessage, history []storedMessage) (storedMessage
 		if hit.PreferredTo(result) {
 			best, result = candidate, hit
 		}
-		if result.Kind == match.Duplicate && result.Distance == 0 {
+		if exactDuplicate(result) {
 			break
 		}
 	}
@@ -596,7 +633,131 @@ const (
 	AllSimilar
 )
 
-func (s *Storage) FindMsgPictureFilter(chatID int64, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) (messages []*SimilarMessage, err error) {
+func (mode SearchMode) skip(id, currentID int) bool {
+	return id == currentID || (mode == BestAutomatic && id > currentID)
+}
+
+type ScanStats struct {
+	RowsScanned int // Rows visited, including skipped message IDs.
+	Candidates  int // Pictures selected for verification or videos scored.
+}
+
+func (s *Storage) GetMessagePicture(ctx context.Context, chatID int64, msgID int) (match.Picture, bool, error) {
+	row := s.db.QueryRowContext(ctx, selectStoredMessages+`where chatId = ? and id = ? and isVideo = 0`, chatID, msgID)
+	msg, err := scanStoredMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return match.Picture{}, false, nil
+	}
+	if err != nil {
+		return match.Picture{}, false, fmt.Errorf("loading picture %d: %w", msgID, err)
+	}
+	return msg.picture, true, nil
+}
+
+func (mode SearchMode) pictureCandidate(queryP, queryD uint64, p, d sql.NullInt64) bool {
+	if !p.Valid || !d.Valid {
+		return true // Legacy rows need the gob fallback.
+	}
+	if bits.OnesCount64(queryD^uint64(d.Int64)) >= 15 {
+		return false
+	}
+	// For /compare, keypoints can confirm a match even at high perceptual distances.
+	return mode != BestAutomatic || bits.OnesCount64(queryP^uint64(p.Int64)) < 10
+}
+
+const selectPictureHashes = `select id, pHashInt, dHashInt from messages
+	where chatId = ? and isVideo = 0 order by id desc`
+
+func (s *Storage) pictureCandidates(ctx context.Context, chatID int64, pic match.Picture, currentID int, mode SearchMode) ([]int, ScanStats, error) {
+	var stats ScanStats
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+	// With a cancellable context go-sqlite3 starts a goroutine per Next.
+	// Poll cancellation ourselves on full-chat picture and video scans.
+	rows, err := s.db.Query(selectPictureHashes, chatID)
+	if err != nil {
+		return nil, stats, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	queryP, queryD := pic.PHash.GetHash(), pic.DHash.GetHash()
+	var ids []int
+	var id int
+	var p, d sql.NullInt64
+	for rows.Next() {
+		if err := rows.Scan(&id, &p, &d); err != nil {
+			return nil, stats, err
+		}
+		stats.RowsScanned++
+		if stats.RowsScanned%4096 == 0 && ctx.Err() != nil {
+			return nil, stats, ctx.Err()
+		}
+		if !mode.skip(id, currentID) && mode.pictureCandidate(queryP, queryD, p, d) {
+			ids = append(ids, id)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+	stats.Candidates = len(ids)
+	return ids, stats, rows.Err()
+}
+
+func (s *Storage) FindSimilarPictures(ctx context.Context, chatID int64, pic match.Picture, currentID int, mode SearchMode) ([]*SimilarMessage, ScanStats, error) {
+	ids, stats, err := s.pictureCandidates(ctx, chatID, pic, currentID, mode)
+	if err != nil {
+		return nil, stats, fmt.Errorf("scanning picture hashes: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, stats, nil
+	}
+	filter := func(msg *MessagePicture) (match.Result, error) {
+		score, err := match.Compare(pic, msg.Picture)
+		if err != nil {
+			return match.Result{}, err
+		}
+		if mode == AllSimilar {
+			return score.Comparison(), nil
+		}
+		return score.Automatic(), nil
+	}
+
+	var hits []*SimilarMessage
+	for chunk := range slices.Chunk(ids, 500) {
+		batch, err := s.matchPictureBatch(ctx, chatID, chunk, mode, filter)
+		if err != nil {
+			return nil, stats, err
+		}
+		hits = append(hits, batch...)
+		if mode == BestAutomatic && len(batch) > 0 && exactDuplicate(batch[len(batch)-1].Result) {
+			break
+		}
+	}
+	return closest(hits, mode), stats, nil
+}
+
+func (s *Storage) matchPictureBatch(ctx context.Context, chatID int64, ids []int, mode SearchMode,
+	filter func(*MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
+	args := make([]any, len(ids)+1)
+	args[0] = chatID
+	for i, id := range ids {
+		args[i+1] = id
+	}
+	params := strings.Repeat("?,", len(ids)-1) + "?"
+	rows, err := s.db.QueryContext(ctx, selectStoredMessages+`where chatId = ? and isVideo = 0
+		and id in (`+params+`) order by id desc`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying picture candidates: %w", err)
+	}
+	return scanPictureRows(rows, mode, filter)
+}
+
+func exactDuplicate(hit match.Result) bool {
+	return hit.Kind == match.Duplicate && hit.Distance == 0
+}
+
+func (s *Storage) FindMsgPictureFilter(chatID int64, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
 	rows, err := s.db.Query(selectStoredMessages+`
 		where chatId = :chatId
 		and isVideo = 0
@@ -605,17 +766,20 @@ func (s *Storage) FindMsgPictureFilter(chatID int64, mode SearchMode, filter fun
 	if err != nil {
 		return nil, fmt.Errorf("querying messages: %w", err)
 	}
+	hits, err := scanPictureRows(rows, mode, filter)
+	if err != nil {
+		return nil, err
+	}
+	return closest(hits, mode), nil
+}
+
+func scanPictureRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) (messages []*SimilarMessage, err error) {
 	defer func() {
 		if closeErr := rows.Close(); err == nil && closeErr != nil {
 			err = fmt.Errorf("closing picture rows: %w", closeErr)
 		}
 	}()
 
-	return scanPictureRows(rows, mode, filter)
-}
-
-func scanPictureRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
-	var messages []*SimilarMessage
 	for rows.Next() {
 		msg, err := scanPictureRow(rows)
 		if err != nil {
@@ -630,7 +794,7 @@ func scanPictureRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessagePi
 		if hit.Kind != "" {
 			messages = append(messages, pictureSimilarMessage(*msg, hit))
 		}
-		if mode == BestAutomatic && hit.Kind == match.Duplicate && hit.Distance == 0 {
+		if mode == BestAutomatic && exactDuplicate(hit) {
 			break
 		}
 	}
@@ -638,7 +802,7 @@ func scanPictureRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessagePi
 		return nil, fmt.Errorf("iterating picture rows: %w", err)
 	}
 
-	return closest(messages, mode), nil
+	return messages, nil
 }
 
 func closest(messages []*SimilarMessage, mode SearchMode) []*SimilarMessage {
@@ -669,7 +833,7 @@ func scanPictureRow(rows *sql.Rows) (*MessagePicture, error) {
 	}, nil
 }
 
-func scanStoredMessage(rows *sql.Rows) (storedMessage, error) {
+func scanStoredMessage(rows interface{ Scan(...any) error }) (storedMessage, error) {
 	var msg storedMessage
 	var pHashInt, dHashInt sql.NullInt64
 	var detail, dHash []byte
@@ -756,20 +920,86 @@ func (s *Storage) SaveMessageVideo(msg *models.Message, pHashes, dHashes *VideoH
 	return nil
 }
 
-func (s *Storage) FindMsgVideoFilter(chatID int64, mode SearchMode, filter func(msg *MessageVideo) (match.Result, error)) (messages []*SimilarMessage, err error) {
-	rows, err := s.db.Query(`
-		select
-			id,
-			userId,
-			chatId,
-			sentDate,
-			pHash,
-			dHash
-		from messages
-		where chatId = :chatId
-		and isVideo = 1
-		order by id desc;
-	`, sql.Named("chatId", chatID))
+func (s *Storage) GetMessageVideo(ctx context.Context, chatID int64, msgID int) (*VideoHashes, *VideoHashes, bool, error) {
+	var pHash, dHash []byte
+	err := s.db.QueryRowContext(ctx, `select pHash, dHash from messages
+		where chatId = ? and id = ? and isVideo = 1`, chatID, msgID).Scan(&pHash, &dHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, false, nil
+	}
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("loading video %d: %w", msgID, err)
+	}
+	p, d, err := decodeVideoHashes(pHash, dHash)
+	return p, d, err == nil, err
+}
+
+func decodeVideoHashes(pHash, dHash []byte) (*VideoHashes, *VideoHashes, error) {
+	p, err := LoadVideoHashes(bytes.NewReader(pHash))
+	if err != nil {
+		return nil, nil, fmt.Errorf("loading pHash: %w", err)
+	}
+	d, err := LoadVideoHashes(bytes.NewReader(dHash))
+	if err != nil {
+		return nil, nil, fmt.Errorf("loading dHash: %w", err)
+	}
+	return p, d, nil
+}
+
+func (s *Storage) FindSimilarVideos(ctx context.Context, chatID int64, pHashes, dHashes *VideoHashes, currentID int, mode SearchMode) ([]*SimilarMessage, ScanStats, error) {
+	var stats ScanStats
+	filter := func(msg Message, pHash, dHash []byte) (match.Result, error) {
+		stats.RowsScanned++
+		if mode.skip(msg.ID, currentID) {
+			return match.Result{}, nil
+		}
+		stats.Candidates++
+		p, err := LoadVideoHashes(bytes.NewReader(pHash))
+		if err != nil {
+			return match.Result{}, fmt.Errorf("loading pHash: %w", err)
+		}
+		pDist, err := averageVideoHashDistance(pHashes, p)
+		if err != nil {
+			return match.Result{}, err
+		}
+		if auto := match.Video(pDist); mode == BestAutomatic || auto.Kind != "" {
+			return auto, nil
+		}
+		d, err := LoadVideoHashes(bytes.NewReader(dHash))
+		if err != nil {
+			return match.Result{}, fmt.Errorf("loading dHash: %w", err)
+		}
+		dDist, err := averageVideoHashDistance(dHashes, d)
+		if err != nil {
+			return match.Result{}, err
+		}
+		return (match.Distance{P: pDist, D: dDist}).Comparison(), nil
+	}
+	hits, err := s.findVideos(ctx, chatID, mode, mode == AllSimilar, filter)
+	return hits, stats, err
+}
+
+func (s *Storage) FindMsgVideoFilter(chatID int64, mode SearchMode, filter func(msg *MessageVideo) (match.Result, error)) ([]*SimilarMessage, error) {
+	decode := func(msg Message, pHash, dHash []byte) (match.Result, error) {
+		p, d, err := decodeVideoHashes(pHash, dHash)
+		if err != nil {
+			return match.Result{}, err
+		}
+		return filter(&MessageVideo{Msg: msg, PHashes: *p, DHashes: *d})
+	}
+	return s.findVideos(context.Background(), chatID, mode, true, decode)
+}
+
+func (s *Storage) findVideos(ctx context.Context, chatID int64, mode SearchMode, withDHash bool,
+	filter func(Message, []byte, []byte) (match.Result, error)) (messages []*SimilarMessage, err error) {
+	query := `select id, userId, chatId, sentDate, pHash`
+	if withDHash {
+		query += `, dHash`
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(query+` from messages where chatId = ? and isVideo = 1 order by id desc`, chatID)
 	if err != nil {
 		return nil, fmt.Errorf("querying messages: %w", err)
 	}
@@ -779,61 +1009,159 @@ func (s *Storage) FindMsgVideoFilter(chatID int64, mode SearchMode, filter func(
 		}
 	}()
 
-	return scanVideoRows(rows, mode, filter)
+	messages, err = scanVideoRows(ctx, rows, mode, withDHash, filter)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return closest(messages, mode), nil
 }
 
-func scanVideoRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessageVideo) (match.Result, error)) ([]*SimilarMessage, error) {
+func scanVideoRows(ctx context.Context, rows *sql.Rows, mode SearchMode, withDHash bool,
+	filter func(Message, []byte, []byte) (match.Result, error)) ([]*SimilarMessage, error) {
 	var messages []*SimilarMessage
+	var msg Message
+	var pHash, dHash []byte
+	dest := []any{&msg.ID, &msg.UserID, &msg.ChatID, &msg.SentDate, &pHash}
+	if withDHash {
+		dest = append(dest, &dHash)
+	}
 	for rows.Next() {
-		msg, err := scanVideoRow(rows)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		hit, err := filter(msg)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("scanning video: %w", err)
+		}
+		hit, err := filter(msg, pHash, dHash)
 		if err != nil {
 			return nil, fmt.Errorf("filtering message: %w", err)
 		}
 
 		if hit.Kind != "" {
-			messages = append(messages, &SimilarMessage{Msg: &msg.Msg, Result: hit})
+			messages = append(messages, &SimilarMessage{Msg: new(msg), Result: hit})
 		}
-		if mode == BestAutomatic && hit.Kind == match.Duplicate && hit.Distance == 0 {
+		if mode == BestAutomatic && exactDuplicate(hit) {
 			break
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterating video rows: %w", err)
 	}
-
-	return closest(messages, mode), nil
+	return messages, nil
 }
 
-func scanVideoRow(rows *sql.Rows) (*MessageVideo, error) {
-	var msg MessageVideo
-	var pHashBytes, dHashBytes []byte
-	err := rows.Scan(
-		&msg.Msg.ID,
-		&msg.Msg.UserID,
-		&msg.Msg.ChatID,
-		&msg.Msg.SentDate,
-		&pHashBytes,
-		&dHashBytes,
-	)
+type DBStats struct {
+	PicturesFull, PicturesLegacy, Videos int64
+	EventsDuplicate, EventsRelated       int64
+	SizeBytes                            int64
+}
+
+func (s *Storage) DBStats(ctx context.Context) (DBStats, error) {
+	// Match the backfill script's NULL and bands-only v1 targets exactly.
+	const query = `select
+		count(*) filter (where isVideo = 0 and length(detail) > 841),
+		count(*) filter (where isVideo = 0 and (detail is null or
+			(length(detail) = 841 and substr(detail,1,5) = x'0100004003' and substr(detail,-4) = zeroblob(4)))),
+		count(*) filter (where isVideo = 1),
+		(select count(*) from bayan_events where kind = 'duplicate'),
+		(select count(*) from bayan_events where kind = 'related'),
+		(select page_count * page_size from pragma_page_count, pragma_page_size)
+		from messages`
+	var stats DBStats
+	err := s.db.QueryRowContext(ctx, query).Scan(&stats.PicturesFull, &stats.PicturesLegacy, &stats.Videos,
+		&stats.EventsDuplicate, &stats.EventsRelated, &stats.SizeBytes)
 	if err != nil {
-		return nil, fmt.Errorf("scanning message: %w", err)
+		return DBStats{}, fmt.Errorf("querying database stats: %w", err)
+	}
+	return stats, nil
+}
+
+type UserStat struct {
+	UserID, Duplicates, Related int
+}
+
+type MatchedPostStat struct {
+	MessageID, Count int
+}
+
+type ChatStats struct {
+	Pictures, Videos, Duplicates, Related int
+	TopUsers                              []UserStat
+	TopPosts                              []MatchedPostStat
+}
+
+func (s *Storage) ChatStats(ctx context.Context, chatID int64, since time.Time, topLimit int) (ChatStats, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ChatStats{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var stats ChatStats
+	err = tx.QueryRowContext(ctx, `select count(*) filter (where isVideo = 0), count(*) filter (where isVideo = 1)
+		from messages where chatId = ?`, chatID).Scan(&stats.Pictures, &stats.Videos)
+	if err != nil {
+		return ChatStats{}, fmt.Errorf("counting chat messages: %w", err)
 	}
 
-	dHash, err := LoadVideoHashes(bytes.NewReader(dHashBytes))
-	if err != nil {
-		return nil, fmt.Errorf("loading dHash: %w", err)
+	events := ` from bayan_events where chatId = ?`
+	args := []any{chatID}
+	if !since.IsZero() {
+		// Normalize live and backfilled UTC offsets, but preserve the driver's
+		// fractional seconds: SQLite's date functions round to milliseconds.
+		events += ` and (unixepoch(createdAt), case when substr(createdAt,20,1) = '.'
+			then cast(substr(createdAt,20,10) as real) else 0 end) >= (?, ?)`
+		args = append(args, since.Unix(), float64(since.Nanosecond())/1e9)
 	}
-	pHash, err := LoadVideoHashes(bytes.NewReader(pHashBytes))
+	const counts = `count(*) filter (where kind = 'duplicate') as duplicates,
+		count(*) filter (where kind = 'related') as related`
+	err = tx.QueryRowContext(ctx, `select `+counts+events, args...).Scan(&stats.Duplicates, &stats.Related)
 	if err != nil {
-		return nil, fmt.Errorf("loading pHash: %w", err)
+		return ChatStats{}, fmt.Errorf("counting chat events: %w", err)
 	}
 
-	msg.DHashes = *dHash
-	msg.PHashes = *pHash
-	return &msg, nil
+	users, err := tx.QueryContext(ctx, `select userId, `+counts+events+`
+		group by userId order by duplicates desc, related desc, userId asc limit ?`, append(args, max(topLimit, 0))...)
+	if err != nil {
+		return ChatStats{}, fmt.Errorf("querying top users: %w", err)
+	}
+	defer func() { _ = users.Close() }()
+	for users.Next() {
+		var user UserStat
+		if err := users.Scan(&user.UserID, &user.Duplicates, &user.Related); err != nil {
+			return ChatStats{}, err
+		}
+		stats.TopUsers = append(stats.TopUsers, user)
+	}
+	if err := users.Err(); err != nil {
+		return ChatStats{}, err
+	}
+
+	stats.TopPosts, err = topPosts(ctx, tx, events, args)
+	if err != nil {
+		return ChatStats{}, fmt.Errorf("querying top posts: %w", err)
+	}
+	return stats, nil
+}
+
+func topPosts(ctx context.Context, tx *sql.Tx, events string, args []any) ([]MatchedPostStat, error) {
+	posts, err := tx.QueryContext(ctx, `select matchedMessageId, count(*)`+events+`
+		and kind = 'duplicate' and matchedMessageId is not null
+		group by matchedMessageId order by count(*) desc, matchedMessageId desc limit 5`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = posts.Close() }()
+	var result []MatchedPostStat
+	for posts.Next() {
+		var post MatchedPostStat
+		if err := posts.Scan(&post.MessageID, &post.Count); err != nil {
+			return nil, err
+		}
+		result = append(result, post)
+	}
+	return result, posts.Err()
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-telegram/bot"
@@ -14,10 +15,6 @@ import (
 )
 
 func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, similar []*storage.SimilarMessage) error {
-	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	names := make(map[int]string)
 	var text strings.Builder
 	shown := min(len(similar), 10)
 	if shown == 0 {
@@ -26,13 +23,14 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 		fmt.Fprintf(&text, "Показано %d из %d:\n", shown, len(similar))
 	}
 
+	ids := make([]int, shown)
+	for i, hit := range similar[:shown] {
+		ids[i] = hit.Msg.UserID
+	}
+	names := b.senderNames(ctx, api, msg.Chat.ID, ids)
 	for _, hit := range similar[:shown] {
 		m := hit.Msg
-		name, ok := names[m.UserID]
-		if !ok {
-			name = comparisonSender(lookupCtx, api, m)
-			names[m.UserID] = name
-		}
+		name := names[m.UserID]
 
 		label := "Визуально похоже"
 		switch hit.Kind {
@@ -41,8 +39,8 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 		case match.Related:
 			label = "Тот же шаблон"
 		}
-		fmt.Fprintf(&text, `<a href="%s">%s</a> · %s — %s`,
-			messageURL(m), m.SentDate.Format("02.01.2006"), html.EscapeString(name), label)
+		fmt.Fprintf(&text, "%s · %s — %s",
+			messageLink(m, m.SentDate.Format("02.01.2006")), html.EscapeString(name), label)
 		if b.showSimilarity {
 			fmt.Fprintf(&text, " (расстояние: %d)", hit.Distance)
 		}
@@ -51,18 +49,18 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 
 	result := strings.TrimSuffix(text.String(), "\n")
 	if pendingID != 0 {
-		return editComparison(ctx, api, msg, pendingID, result)
+		return b.editComparison(ctx, api, msg, pendingID, result)
 	}
-	_, err := sendComparison(ctx, api, msg, result)
+	_, err := b.sendComparison(ctx, api, msg, result)
 	return err
 }
 
 // Telegram allows only 15 seconds to reply to an ephemeral command.
-func acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Message) (int, error) {
+func (b *bayanBot) acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Message) (int, error) {
 	if msg.EphemeralMessageID == 0 {
 		return 0, nil
 	}
-	pending, err := sendComparison(ctx, api, msg, "Сравниваю…")
+	pending, err := b.sendComparison(ctx, api, msg, "Сравниваю…")
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +70,9 @@ func acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Messag
 	return pending.EphemeralMessageID, nil
 }
 
-func sendComparison(ctx context.Context, api *bot.Bot, msg *models.Message, text string) (*models.Message, error) {
+func (b *bayanBot) sendComparison(ctx context.Context, api *bot.Bot, msg *models.Message, text string) (*models.Message, error) {
+	ctx, done := b.stage(ctx, "reply")
+	defer done()
 	params := &bot.SendMessageParams{
 		ChatID:              msg.Chat.ID,
 		Text:                text,
@@ -88,7 +88,9 @@ func sendComparison(ctx context.Context, api *bot.Bot, msg *models.Message, text
 	return api.SendMessage(ctx, params)
 }
 
-func editComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, text string) error {
+func (b *bayanBot) editComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, text string) error {
+	ctx, done := b.stage(ctx, "reply")
+	defer done()
 	_, err := api.EditEphemeralMessageText(ctx, &bot.EditEphemeralMessageTextParams{
 		ChatID:             msg.Chat.ID,
 		ReceiverUserID:     msg.From.ID,
@@ -101,7 +103,6 @@ func editComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pend
 }
 
 func memberUser(member *models.ChatMember) *models.User {
-
 	switch member.Type {
 	case models.ChatMemberTypeOwner:
 		return member.Owner.User
@@ -120,20 +121,97 @@ func memberUser(member *models.ChatMember) *models.User {
 	return nil
 }
 
-func comparisonSender(ctx context.Context, api *bot.Bot, msg *storage.Message) string {
-	member, err := api.GetChatMember(ctx, &bot.GetChatMemberParams{ChatID: msg.ChatID, UserID: int64(msg.UserID)})
+type senderKey struct {
+	chatID int64
+	userID int
+}
+
+type cachedSender struct {
+	name    string
+	expires time.Time
+}
+
+type senderCache struct {
+	mu      sync.Mutex
+	entries map[senderKey]cachedSender
+}
+
+func (c *senderCache) get(key senderKey) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[key]
+	if time.Now().Before(entry.expires) {
+		return entry.name
+	}
+	return ""
+}
+
+func (c *senderCache) put(key senderKey, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[senderKey]cachedSender)
+	}
+	c.entries[key] = cachedSender{name, time.Now().Add(time.Hour)}
+	if len(c.entries) > 2000 {
+		oldest := key
+		for k, entry := range c.entries {
+			if entry.expires.Before(c.entries[oldest].expires) {
+				oldest = k
+			}
+		}
+		delete(c.entries, oldest)
+	}
+}
+
+func (b *bayanBot) senderNames(ctx context.Context, api *bot.Bot, chatID int64, ids []int) map[int]string {
+	ctx, done := b.stage(ctx, "sender_lookup")
+	defer done()
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	names := make(map[int]string, len(ids))
+	var missing []int
+	for _, id := range ids {
+		if _, ok := names[id]; ok {
+			continue
+		}
+		names[id] = b.senders.get(senderKey{chatID, id})
+		if names[id] == "" {
+			missing = append(missing, id)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, id := range missing {
+		wg.Go(func() {
+			name := lookupSender(ctx, api, chatID, id)
+			if name != "" {
+				b.senders.put(senderKey{chatID, id}, name)
+			} else {
+				name = fmt.Sprintf("ID %d", id)
+			}
+			mu.Lock()
+			names[id] = name
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return names
+}
+
+func lookupSender(ctx context.Context, api *bot.Bot, chatID int64, id int) string {
+	member, err := api.GetChatMember(ctx, &bot.GetChatMemberParams{ChatID: chatID, UserID: int64(id)})
 	if err != nil || member == nil {
-		return fmt.Sprintf("ID %d", msg.UserID)
+		return ""
 	}
 
 	user := memberUser(member)
 	if user == nil {
-		return fmt.Sprintf("ID %d", msg.UserID)
+		return ""
 	}
 	name := strings.Join(strings.Fields(user.FirstName+" "+user.LastName), " ")
-	if name == "" {
-		return fmt.Sprintf("ID %d", msg.UserID)
-	}
 	// Ten rows still fit Telegram's 4096-character limit even with all emoji.
 	return fmt.Sprintf("%.128s", strings.ReplaceAll(name, "@", "＠"))
 }
