@@ -1,5 +1,5 @@
 ---
-name: Bayan Regression Corpus
+name: bayan-regression
 description: Add a Telegram Bayan detection report to the real-media regression corpus
 ---
 
