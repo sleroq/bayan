@@ -189,7 +189,9 @@ func TestComparisonFiltersUnrelatedHits(t *testing.T) {
 		{"near pHash rejected by keypoints", 0x7ff, 0x1f, testFeatures(5), Result{}},
 		{"near pHash without legacy keypoints", 0x3ff, 0x3fff, nil, Result{}},
 		{"legacy duplicate still matches", 0xff, 0x3fff, nil, Result{Kind: Duplicate, Distance: 8}},
-		{"unrelated pHash despite close dHash", 0x3fff, 0x1f, testFeatures(12), Result{}},
+		{"far pHash with strong keypoints", 0xfffff, 0x1f, testFeatures(10), Result{Kind: Similar, Distance: 20}},
+		{"far pHash with weak keypoints", 0xfffff, 0x1f, testFeatures(9), Result{}},
+		{"far pHash without legacy keypoints", 0xfffff, 0x1f, nil, Result{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := Picture{

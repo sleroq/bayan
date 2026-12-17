@@ -32,13 +32,16 @@ func (d Distance) Automatic() Result {
 
 // Comparison widens the perceptual gate slightly while still dropping distinct hits.
 func (d Distance) Comparison() Result {
-	if d.P >= 14 || d.D >= 15 || d.Distinct {
+	if d.D >= 15 || d.Distinct {
 		return Result{}
 	}
 	if auto := d.Automatic(); auto.Kind != "" {
 		return auto
 	}
-	return Result{Kind: Similar, Distance: d.P}
+	if d.P < 14 || d.Similar {
+		return Result{Kind: Similar, Distance: d.P}
+	}
+	return Result{}
 }
 
 func kindRank(k Kind) int {

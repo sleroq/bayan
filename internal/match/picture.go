@@ -24,6 +24,7 @@ type Distance struct {
 	P, D     int
 	Related  bool
 	Distinct bool
+	Similar  bool // Confirmed by local keypoints for broader /compare matches.
 }
 
 func (d Distance) Duplicate() bool {
@@ -40,7 +41,12 @@ func Compare(a, b Picture) (Distance, error) {
 		return Distance{}, err
 	}
 	score := Distance{P: p, D: d}
-	if p >= 14 || d >= 15 {
+	if d >= 15 {
+		return score, nil
+	}
+	if p >= 14 {
+		inliers, _, _, ok := matchKeypoints(a.Keypoints, b.Keypoints)
+		score.Similar = ok && inliers >= 10
 		return score, nil
 	}
 	return verifyCandidate(a, b, score), nil
