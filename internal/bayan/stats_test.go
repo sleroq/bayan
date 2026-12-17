@@ -25,7 +25,7 @@ func TestStatsCmd(t *testing.T) {
 	const index = "\n\nВсего в индексе: картинок — 11, видео — 11"
 	const all = user + "13.6% (3/22)" + post + "3" + index
 	const month = user + "9.5% (2/21)" + post + "2" + index
-	const week = user + "5% (1/20)" + post + "1" + index
+	const week = user + "5% (1/20)" + index
 	const empty = "Для рейтинга нужно от 20 медиапостов и хотя бы один баян за период."
 
 	for _, tc := range []struct {

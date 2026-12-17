@@ -52,7 +52,7 @@ func statsSince(text string) time.Time {
 func formatStats(chatID int64, stats storage.ChatStats, names map[int]string) string {
 	var text strings.Builder
 	text.WriteString(formatRanking(stats.TopUsers, names))
-	if len(stats.TopPosts) > 0 {
+	if len(stats.TopPosts) > 0 && stats.TopPosts[0].Count > 1 {
 		text.WriteString("\n\n<b>Самые повторяемые посты:</b>")
 		for i, post := range stats.TopPosts {
 			msg := &storage.Message{ChatID: int(chatID), ID: post.MessageID}
