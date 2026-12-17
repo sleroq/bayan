@@ -3,16 +3,19 @@ package storage
 import (
 	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"encoding/gob"
 	"fmt"
+	"io"
+	"math"
+	"slices"
+	"sort"
+	"time"
+
 	"github.com/corona10/goimagehash"
 	"github.com/go-telegram/bot/models"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/sleroq/bayan/internal/match"
-	"io"
-	"slices"
-	"sort"
-	"time"
 )
 
 type Storage struct {
@@ -101,8 +104,8 @@ type MessageVideo struct {
 }
 
 type SimilarMessage struct {
-	Msg      *Message
-	Distance int
+	Msg *Message
+	match.Result
 }
 
 type storedMessage struct {
@@ -163,42 +166,158 @@ func New(filepath string) (*Storage, error) {
 		return nil, fmt.Errorf("creating bayan_events chat createdAt index: %w", err)
 	}
 
+	if err := ensurePictureColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrating message pictures: %w", err)
+	}
+	if err := ensureEventKind(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrating bayan events: %w", err)
+	}
 	return &Storage{db}, nil
 }
 
-func (s *Storage) SaveBayanEvent(chatID int64, messageID int, userID int64, matchedMessageID int, distance int) error {
-	_, err := s.db.Exec(`
-		insert or ignore into bayan_events (
-			chatId,
-			messageId,
-			userId,
-			matchedMessageId,
-			distance,
-			createdAt
-		) values (
-			:chatId,
-			:messageId,
-			:userId,
-			:matchedMessageId,
-			:distance,
-			:createdAt
-		);
-	`,
-		sql.Named("chatId", chatID),
-		sql.Named("messageId", messageID),
-		sql.Named("userId", userID),
-		sql.Named("matchedMessageId", matchedMessageID),
-		sql.Named("distance", distance),
-		sql.Named("createdAt", time.Now()),
-	)
+func ensurePictureColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, col := range []struct{ name, kind string }{
+		{"pHashInt", "integer"}, {"dHashInt", "integer"}, {"detail", "blob"},
+	} {
+		var found bool
+		err := tx.QueryRow("select exists(select 1 from pragma_table_info('messages') where name=?)", col.name).Scan(&found)
+		if err != nil {
+			return err
+		}
+		if found {
+			continue
+		}
+		if _, err := tx.Exec("alter table messages add column " + col.name + " " + col.kind); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return backfillPictureHashes(db)
+}
+
+const backfillBatchSize = 1000
+
+type pictureHashUpdate struct {
+	rowID, pHash, dHash int64
+	detail              []byte
+}
+
+func backfillPictureHashes(db *sql.DB) error {
+	var after int64
+	for {
+		batch, err := readPictureBatch(db, after)
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		if err := updatePictureBatch(db, batch); err != nil {
+			return err
+		}
+		if len(batch) < backfillBatchSize {
+			return nil
+		}
+		after = batch[len(batch)-1].rowID
+	}
+}
+
+func readPictureBatch(db *sql.DB, after int64) ([]pictureHashUpdate, error) {
+	rows, err := db.Query(`select rowid, pHash, dHash from messages
+		where isVideo = 0 and (pHashInt is null or dHashInt is null)
+		and rowid > ? order by rowid limit ?`, after, backfillBatchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var batch []pictureHashUpdate
+	for rows.Next() {
+		var rowID int64
+		var pHash, dHash []byte
+		if err := rows.Scan(&rowID, &pHash, &dHash); err != nil {
+			return nil, err
+		}
+		pic, err := loadPicture(pHash, dHash)
+		if err != nil {
+			return nil, fmt.Errorf("loading picture row %d: %w", rowID, err)
+		}
+		if pic.PHash.GetKind() != goimagehash.PHash || pic.DHash.GetKind() != goimagehash.DHash {
+			return nil, fmt.Errorf("picture row %d: expected PHash and DHash, got kinds %v and %v",
+				rowID, pic.PHash.GetKind(), pic.DHash.GetKind())
+		}
+		detail, err := encodePictureDetail(pic)
+		if err != nil {
+			return nil, err
+		}
+		batch = append(batch, pictureHashUpdate{rowID, int64(pic.PHash.GetHash()), int64(pic.DHash.GetHash()), detail})
+	}
+	return batch, rows.Err()
+}
+
+func updatePictureBatch(db *sql.DB, batch []pictureHashUpdate) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	update, err := tx.Prepare(`update messages set pHashInt = ?, dHashInt = ?, detail = coalesce(detail, ?)
+		where rowid = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = update.Close() }()
+
+	for _, row := range batch {
+		if _, err := update.Exec(row.pHash, row.dHash, row.detail, row.rowID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func ensureEventKind(db *sql.DB) error {
+	var found bool
+	err := db.QueryRow("select exists(select 1 from pragma_table_info('bayan_events') where name='kind')").Scan(&found)
+	if err != nil || found {
+		return err
+	}
+	// Every event written before the migration was a duplicate notification.
+	_, err = db.Exec(`alter table bayan_events add column kind text not null
+ default 'duplicate' check(kind in ('duplicate','related'))`)
+	return err
+}
+
+const insertEvent = `insert into bayan_events (chatId,messageId,userId,matchedMessageId,distance,createdAt,kind)
+ values (?,?,?,?,?,?,?) on conflict(chatId,messageId) do nothing`
+
+func (s *Storage) SaveBayanEvent(msg *models.Message, hit *SimilarMessage) error {
+	_, err := s.db.Exec(insertEvent, msg.Chat.ID, msg.ID, senderID(msg), hit.Msg.ID, hit.Distance, time.Now(), hit.Kind)
 	if err != nil {
 		return fmt.Errorf("saving bayan event: %w", err)
 	}
-
 	return nil
 }
 
-// BackfillBayanEvents recreates duplicate detections from the stored hashes.
+func senderID(msg *models.Message) int64 {
+	if msg.SenderChat != nil {
+		return msg.SenderChat.ID
+	}
+	if msg.From != nil {
+		return msg.From.ID
+	}
+	return 0
+}
+
+// BackfillBayanEvents recreates duplicate and related detections from stored hashes.
 // It returns the number of events inserted; existing events are left unchanged.
 func (s *Storage) BackfillBayanEvents() (int, error) {
 	messages, err := s.loadBackfillMessages()
@@ -212,10 +331,7 @@ func (s *Storage) BackfillBayanEvents() (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	insert, err := tx.Prepare(`
-		insert or ignore into bayan_events (chatId, messageId, userId, matchedMessageId, distance, createdAt)
-		values (?, ?, ?, ?, ?, ?);
-	`)
+	insert, err := tx.Prepare(insertEvent)
 	if err != nil {
 		return 0, fmt.Errorf("preparing bayan event backfill insert: %w", err)
 	}
@@ -233,30 +349,24 @@ func (s *Storage) BackfillBayanEvents() (int, error) {
 	return inserted, nil
 }
 
+// Avoid copying the legacy gob blobs out of SQLite for migrated pictures.
+const selectStoredMessages = `select id, userId, chatId, sentDate, isVideo, pHashInt, dHashInt, detail,
+	case when isVideo = 1 or pHashInt is null or dHashInt is null then pHash end,
+	case when pHashInt is null or dHashInt is null then dHash end
+	from messages `
+
 func (s *Storage) loadBackfillMessages() ([]storedMessage, error) {
-	rows, err := s.db.Query(`
-		select id, userId, chatId, sentDate, isVideo, pHash, dHash
-		from messages
-		order by chatId asc, id asc;
-	`)
+	rows, err := s.db.Query(selectStoredMessages + `order by chatId asc, id asc`)
 	if err != nil {
 		return nil, fmt.Errorf("querying messages for bayan event backfill: %w", err)
 	}
 
 	var messages []storedMessage
 	for rows.Next() {
-		var msg storedMessage
-		var dHash []byte
-		if err := rows.Scan(&msg.ID, &msg.UserID, &msg.ChatID, &msg.SentDate, &msg.isVideo, &msg.pHash, &dHash); err != nil {
+		msg, err := scanStoredMessage(rows)
+		if err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("scanning message for bayan event backfill: %w", err)
-		}
-		if !msg.isVideo {
-			msg.picture, err = loadPicture(msg.pHash, dHash)
-			if err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
 		}
 		messages = append(messages, msg)
 	}
@@ -271,76 +381,73 @@ func (s *Storage) loadBackfillMessages() ([]storedMessage, error) {
 	return messages, nil
 }
 
-func storedMessageHashDistance(current, candidate storedMessage) (int, error) {
-	if current.isVideo {
-		currentHashes, err := LoadVideoHashes(bytes.NewReader(current.pHash))
+func storedMatch(current, candidate storedMessage) (match.Result, error) {
+	if !current.isVideo {
+		score, err := match.Compare(current.picture, candidate.picture)
 		if err != nil {
-			return 0, fmt.Errorf("loading video hashes for bayan event backfill: %w", err)
+			return match.Result{}, err
 		}
-		candidateHashes, err := LoadVideoHashes(bytes.NewReader(candidate.pHash))
-		if err != nil {
-			return 0, fmt.Errorf("loading candidate video hashes for bayan event backfill: %w", err)
-		}
-		distance, err := averageVideoHashDistance(currentHashes, candidateHashes)
-		if err != nil {
-			return 0, fmt.Errorf("calculating video distance for bayan event backfill: %w", err)
-		}
-		return distance, nil
+		return score.Automatic(), nil
 	}
-
-	score, err := match.Compare(current.picture, candidate.picture)
+	a, err := LoadVideoHashes(bytes.NewReader(current.pHash))
 	if err != nil {
-		return 0, err
+		return match.Result{}, err
 	}
-	if !score.Duplicate() {
-		return 10, nil
+	b, err := LoadVideoHashes(bytes.NewReader(candidate.pHash))
+	if err != nil {
+		return match.Result{}, err
 	}
-	return score.P, nil
+	distance, err := averageVideoHashDistance(a, b)
+	if err != nil {
+		return match.Result{}, err
+	}
+	return match.Video(distance), nil
 }
 
-func insertBayanEvent(insert *sql.Stmt, current, candidate storedMessage, distance int) (int, error) {
-	result, err := insert.Exec(current.ChatID, current.ID, current.UserID, candidate.ID, distance, current.SentDate)
-	if err != nil {
-		return 0, fmt.Errorf("inserting bayan event backfill: %w", err)
+func bestPrevious(current storedMessage, history []storedMessage) (storedMessage, match.Result, error) {
+	var best storedMessage
+	var result match.Result
+	for _, candidate := range slices.Backward(history) {
+		if candidate.isVideo != current.isVideo {
+			continue
+		}
+		hit, err := storedMatch(current, candidate)
+		if err != nil {
+			return best, result, fmt.Errorf("comparing messages for event backfill: %w", err)
+		}
+		if hit.PreferredTo(result) {
+			best, result = candidate, hit
+		}
+		if result.Kind == match.Duplicate && result.Distance == 0 {
+			break
+		}
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("counting bayan event backfill insert: %w", err)
-	}
-	return int(count), nil
+	return best, result, nil
 }
 
 func insertBackfillEvents(insert *sql.Stmt, messages []storedMessage) (int, error) {
 	previous := make(map[int][]storedMessage)
 	inserted := 0
 	for _, current := range messages {
-		var best storedMessage
-		bestDistance := 10
-		for _, candidate := range slices.Backward(previous[current.ChatID]) {
-			if candidate.isVideo != current.isVideo {
-				continue
-			}
-
-			distance, err := storedMessageHashDistance(current, candidate)
-			if err != nil {
-				return 0, err
-			}
-
-			if distance < bestDistance {
-				best, bestDistance = candidate, distance
-			}
-			if bestDistance == 0 {
-				break
-			}
-		}
-		if bestDistance < 10 {
-			count, err := insertBayanEvent(insert, current, best, bestDistance)
-			if err != nil {
-				return 0, err
-			}
-			inserted += count
+		best, hit, err := bestPrevious(current, previous[current.ChatID])
+		if err != nil {
+			return 0, err
 		}
 		previous[current.ChatID] = append(previous[current.ChatID], current)
+		if hit.Kind == "" {
+			continue
+		}
+
+		result, err := insert.Exec(current.ChatID, current.ID, current.UserID,
+			best.ID, hit.Distance, current.SentDate, hit.Kind)
+		if err != nil {
+			return 0, fmt.Errorf("inserting bayan event backfill: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		inserted += int(count)
 	}
 	return inserted, nil
 }
@@ -374,9 +481,63 @@ type pictureDetail struct {
 	BandsV1 []byte
 }
 
+const pictureDetailVersion = 1
+
+func encodePictureDetail(pic match.Picture) ([]byte, error) {
+	if pic.TextLen == 0 && len(pic.Bands) == 0 && len(pic.Keypoints) == 0 && len(pic.TextHash) == 0 {
+		return nil, nil
+	}
+
+	if max(len(pic.Bands), len(pic.Keypoints), len(pic.TextHash)) > math.MaxUint16 {
+		return nil, fmt.Errorf("picture detail field exceeds %d bytes", math.MaxUint16)
+	}
+	data := make([]byte, 1, 9+len(pic.Bands)+len(pic.Keypoints)+len(pic.TextHash))
+	data[0] = pictureDetailVersion
+	data = binary.LittleEndian.AppendUint16(data, pic.TextLen)
+	for _, field := range [][]byte{pic.Bands, pic.Keypoints, pic.TextHash} {
+		data = binary.LittleEndian.AppendUint16(data, uint16(len(field)))
+		data = append(data, field...)
+	}
+	return data, nil
+}
+
+func decodePictureDetail(data []byte, pic *match.Picture) error {
+	if len(data) < 3 {
+		return io.ErrUnexpectedEOF
+	}
+	if data[0] != pictureDetailVersion {
+		return fmt.Errorf("unknown picture detail version %d", data[0])
+	}
+	pic.TextLen = binary.LittleEndian.Uint16(data[1:])
+	data = data[3:]
+	for _, field := range []*[]byte{&pic.Bands, &pic.Keypoints, &pic.TextHash} {
+		if len(data) < 2 {
+			return io.ErrUnexpectedEOF
+		}
+		n := int(binary.LittleEndian.Uint16(data))
+		data = data[2:]
+		if n > len(data) {
+			return io.ErrUnexpectedEOF
+		}
+		if n > 0 {
+			*field = data[:n:n]
+			data = data[n:]
+		}
+	}
+	if len(data) != 0 {
+		return fmt.Errorf("unexpected trailing picture detail: %d bytes", len(data))
+	}
+	return nil
+}
+
 func (s *Storage) SaveMessagePicture(msg *models.Message, pic match.Picture) error {
+	detail, err := encodePictureDetail(pic)
+	if err != nil {
+		return err
+	}
+
 	var pHashDump bytes.Buffer
-	err := pic.PHash.Dump(&pHashDump)
+	err = pic.PHash.Dump(&pHashDump)
 	if err != nil {
 		return fmt.Errorf("dumping pHash: %w", err)
 	}
@@ -393,24 +554,33 @@ func (s *Storage) SaveMessagePicture(msg *models.Message, pic match.Picture) err
 			userId,
 			chatId,
 			sentDate,
-		    isVideo,
+			isVideo,
 			pHash,
-			dHash
+			dHash,
+			pHashInt,
+			dHashInt,
+			detail
 		) values (
 			:id,
 			:userId,
 			:chatId,
 			:sentDate,
-		    0,
+			0,
 			:pHash,
-			:dHash
+			:dHash,
+			:pHashInt,
+			:dHashInt,
+			:detail
 		);`,
 		sql.Named("id", msg.ID),
-		sql.Named("userId", msg.From.ID),
+		sql.Named("userId", senderID(msg)),
 		sql.Named("chatId", msg.Chat.ID),
 		sql.Named("sentDate", msg.Date),
 		sql.Named("pHash", pHashDump.Bytes()),
 		sql.Named("dHash", dHashDump.Bytes()),
+		sql.Named("pHashInt", int64(pic.PHash.GetHash())),
+		sql.Named("dHashInt", int64(pic.DHash.GetHash())),
+		sql.Named("detail", detail),
 	)
 	if err != nil {
 		return fmt.Errorf("saving message to database: %w", err)
@@ -419,21 +589,15 @@ func (s *Storage) SaveMessagePicture(msg *models.Message, pic match.Picture) err
 	return nil
 }
 
-// FindMsgPictureFilter finds messages in the database and applies a filter to them.
-// The filter function should return the distance between the hashes, whether
-// the message is a match and an error if any.
-// Closest match first, newest message first on ties.
-// If limit is 0, all matches are returned.
-func (s *Storage) FindMsgPictureFilter(chatID int64, limit int, filter func(msg *MessagePicture) (dist int, ok bool, err error)) (messages []*SimilarMessage, err error) {
-	rows, err := s.db.Query(`
-		select
-			id,
-			userId,
-			chatId,
-			sentDate,
-			pHash,
-			dHash
-		from messages
+type SearchMode int
+
+const (
+	BestAutomatic SearchMode = iota
+	AllSimilar
+)
+
+func (s *Storage) FindMsgPictureFilter(chatID int64, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) (messages []*SimilarMessage, err error) {
+	rows, err := s.db.Query(selectStoredMessages+`
 		where chatId = :chatId
 		and isVideo = 0
 		order by id desc;
@@ -447,10 +611,10 @@ func (s *Storage) FindMsgPictureFilter(chatID int64, limit int, filter func(msg 
 		}
 	}()
 
-	return scanPictureRows(rows, limit, filter)
+	return scanPictureRows(rows, mode, filter)
 }
 
-func scanPictureRows(rows *sql.Rows, limit int, filter func(msg *MessagePicture) (dist int, ok bool, err error)) ([]*SimilarMessage, error) {
+func scanPictureRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
 	var messages []*SimilarMessage
 	for rows.Next() {
 		msg, err := scanPictureRow(rows)
@@ -458,16 +622,15 @@ func scanPictureRows(rows *sql.Rows, limit int, filter func(msg *MessagePicture)
 			return nil, err
 		}
 
-		dist, ok, err := filter(msg)
+		hit, err := filter(msg)
 		if err != nil {
 			return nil, fmt.Errorf("filtering message: %w", err)
 		}
 
-		if ok {
-			messages = append(messages, pictureSimilarMessage(*msg, dist))
+		if hit.Kind != "" {
+			messages = append(messages, pictureSimilarMessage(*msg, hit))
 		}
-
-		if limit == 1 && ok && dist == 0 {
+		if mode == BestAutomatic && hit.Kind == match.Duplicate && hit.Distance == 0 {
 			break
 		}
 	}
@@ -475,34 +638,56 @@ func scanPictureRows(rows *sql.Rows, limit int, filter func(msg *MessagePicture)
 		return nil, fmt.Errorf("iterating picture rows: %w", err)
 	}
 
-	return closest(messages, limit), nil
+	return closest(messages, mode), nil
 }
 
-func closest(messages []*SimilarMessage, limit int) []*SimilarMessage {
-	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Distance < messages[j].Distance })
-	if limit > 0 && len(messages) > limit {
-		return messages[:limit]
+func closest(messages []*SimilarMessage, mode SearchMode) []*SimilarMessage {
+	if mode == BestAutomatic && len(messages) > 0 {
+		best := messages[0]
+		for _, hit := range messages[1:] {
+			if hit.PreferredTo(best.Result) {
+				best = hit
+			}
+		}
+		return []*SimilarMessage{best}
 	}
+	// Rows arrive newest first. Stable sorting preserves that order for ties.
+	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Distance < messages[j].Distance })
 	return messages
 }
 
 func scanPictureRow(rows *sql.Rows) (*MessagePicture, error) {
-	var msg MessagePicture
-	var pHashBytes, dHashBytes []byte
-	err := rows.Scan(
-		&msg.ID,
-		&msg.UserID,
-		&msg.ChatID,
-		&msg.SentDate,
-		&pHashBytes,
-		&dHashBytes,
-	)
+	msg, err := scanStoredMessage(rows)
 	if err != nil {
 		return nil, fmt.Errorf("scanning message: %w", err)
 	}
+	return &MessagePicture{
+		ID: msg.ID, UserID: msg.UserID, ChatID: msg.ChatID,
+		SentDate: msg.SentDate, Picture: msg.picture,
+	}, nil
+}
 
-	msg.Picture, err = loadPicture(pHashBytes, dHashBytes)
-	return &msg, err
+func scanStoredMessage(rows *sql.Rows) (storedMessage, error) {
+	var msg storedMessage
+	var pHashInt, dHashInt sql.NullInt64
+	var detail, dHash []byte
+	err := rows.Scan(&msg.ID, &msg.UserID, &msg.ChatID, &msg.SentDate, &msg.isVideo,
+		&pHashInt, &dHashInt, &detail, &msg.pHash, &dHash)
+	if err != nil || msg.isVideo {
+		return msg, err
+	}
+	if !pHashInt.Valid || !dHashInt.Valid {
+		msg.picture, err = loadPicture(msg.pHash, dHash)
+		return msg, err
+	}
+
+	// SQLite integers are signed; converting back to uint64 preserves all 64 bits.
+	msg.picture.PHash = goimagehash.NewImageHash(uint64(pHashInt.Int64), goimagehash.PHash)
+	msg.picture.DHash = goimagehash.NewImageHash(uint64(dHashInt.Int64), goimagehash.DHash)
+	if len(detail) > 0 {
+		err = decodePictureDetail(detail, &msg.picture)
+	}
+	return msg, err
 }
 
 func loadPicture(pHashBytes, dHashBytes []byte) (match.Picture, error) {
@@ -517,20 +702,11 @@ func loadPicture(pHashBytes, dHashBytes []byte) (match.Picture, error) {
 	return match.Picture{PHash: p, DHash: goimagehash.NewImageHash(detail.Hash, detail.Kind), Bands: detail.BandsV1}, nil
 }
 
-func pictureSimilarMessage(msg MessagePicture, distance int) *SimilarMessage {
+func pictureSimilarMessage(msg MessagePicture, hit match.Result) *SimilarMessage {
 	return &SimilarMessage{
-		Msg: &Message{
-			ID:       msg.ID,
-			UserID:   msg.UserID,
-			ChatID:   msg.ChatID,
-			SentDate: msg.SentDate,
-		},
-		Distance: distance,
+		Msg:    &Message{ID: msg.ID, UserID: msg.UserID, ChatID: msg.ChatID, SentDate: msg.SentDate},
+		Result: hit,
 	}
-}
-
-func similarMessage(msg Message, distance int) *SimilarMessage {
-	return &SimilarMessage{Msg: &msg, Distance: distance}
 }
 
 func (s *Storage) SaveMessageVideo(msg *models.Message, pHashes, dHashes *VideoHashes) error {
@@ -565,7 +741,7 @@ func (s *Storage) SaveMessageVideo(msg *models.Message, pHashes, dHashes *VideoH
 			:dHash
 		);`,
 		sql.Named("id", msg.ID),
-		sql.Named("userId", msg.From.ID),
+		sql.Named("userId", senderID(msg)),
 		sql.Named("chatId", msg.Chat.ID),
 		sql.Named("sentDate", msg.Date),
 		sql.Named("pHash", pHashDump.Bytes()),
@@ -578,7 +754,7 @@ func (s *Storage) SaveMessageVideo(msg *models.Message, pHashes, dHashes *VideoH
 	return nil
 }
 
-func (s *Storage) FindMsgVideoFilter(chatID int64, limit int, filter func(msg *MessageVideo) (dist int, ok bool, err error)) (messages []*SimilarMessage, err error) {
+func (s *Storage) FindMsgVideoFilter(chatID int64, mode SearchMode, filter func(msg *MessageVideo) (match.Result, error)) (messages []*SimilarMessage, err error) {
 	rows, err := s.db.Query(`
 		select
 			id,
@@ -601,10 +777,10 @@ func (s *Storage) FindMsgVideoFilter(chatID int64, limit int, filter func(msg *M
 		}
 	}()
 
-	return scanVideoRows(rows, limit, filter)
+	return scanVideoRows(rows, mode, filter)
 }
 
-func scanVideoRows(rows *sql.Rows, limit int, filter func(msg *MessageVideo) (dist int, ok bool, err error)) ([]*SimilarMessage, error) {
+func scanVideoRows(rows *sql.Rows, mode SearchMode, filter func(msg *MessageVideo) (match.Result, error)) ([]*SimilarMessage, error) {
 	var messages []*SimilarMessage
 	for rows.Next() {
 		msg, err := scanVideoRow(rows)
@@ -612,16 +788,15 @@ func scanVideoRows(rows *sql.Rows, limit int, filter func(msg *MessageVideo) (di
 			return nil, err
 		}
 
-		dist, ok, err := filter(msg)
+		hit, err := filter(msg)
 		if err != nil {
 			return nil, fmt.Errorf("filtering message: %w", err)
 		}
 
-		if ok {
-			messages = append(messages, similarMessage(msg.Msg, dist))
+		if hit.Kind != "" {
+			messages = append(messages, &SimilarMessage{Msg: &msg.Msg, Result: hit})
 		}
-
-		if limit == 1 && ok && dist == 0 {
+		if mode == BestAutomatic && hit.Kind == match.Duplicate && hit.Distance == 0 {
 			break
 		}
 	}
@@ -629,7 +804,7 @@ func scanVideoRows(rows *sql.Rows, limit int, filter func(msg *MessageVideo) (di
 		return nil, fmt.Errorf("iterating video rows: %w", err)
 	}
 
-	return closest(messages, limit), nil
+	return closest(messages, mode), nil
 }
 
 func scanVideoRow(rows *sql.Rows) (*MessageVideo, error) {

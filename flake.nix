@@ -7,9 +7,9 @@
 
   outputs =
     {
-      self,
       nixpkgs,
       flake-utils,
+      ...
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -29,6 +29,7 @@
           buildInputs = with pkgs; [
             sqlite
             ffmpeg
+            tesseract
           ];
           nativeBuildInputs = with pkgs; [
             pkg-config
@@ -37,7 +38,12 @@
           env.CGO_ENABLED = "1";
           modRoot = ".";
           postInstall = ''
-            wrapProgram $out/bin/bayan --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}
+            wrapProgram $out/bin/bayan --prefix PATH : ${
+              pkgs.lib.makeBinPath [
+                pkgs.ffmpeg
+                pkgs.tesseract
+              ]
+            }
           '';
           meta = with pkgs.lib; {
             description = "Duplicate image and video detector bot for Telegram";
@@ -59,6 +65,7 @@
             gopls
             go-tools
             ffmpeg
+            tesseract
             sqlite
             pkg-config
             air

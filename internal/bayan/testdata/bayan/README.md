@@ -29,6 +29,7 @@ Run the corpus with:
 BAYAN_EVALUATE=1 go test -count=1 -v ./internal/bayan -run TestBayanDetectionFromTelegramCases
 ```
 
-Only duplicates should trigger replies. Missed duplicates, new false positives
+Only duplicates should trigger «Баян»; related images trigger «Похоже».
+Missed duplicates, new false positives
 and stale entries in the encrypted known-failures.txt fail the suite. Release
 evaluation requires unlocked fixtures and also checks simulated thumbnails.

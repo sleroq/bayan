@@ -10,6 +10,7 @@ import (
 	"github.com/sleroq/bayan/internal/match"
 	"github.com/sleroq/bayan/internal/storage"
 	"go.uber.org/zap"
+	"image"
 	"image/jpeg"
 	"io"
 	"math/rand"
@@ -25,6 +26,8 @@ import (
 type bayanBot struct {
 	token          string
 	logger         *zap.Logger
+	ocr            match.TextExtractor
+	ocrSlots       chan struct{}
 	store          *storage.Storage
 	kekReplyChance float64
 	showSimilarity bool
@@ -36,13 +39,20 @@ type Config struct {
 }
 
 func newBayanBot(token string, store *storage.Storage, logger *zap.Logger, cfg Config) *bayanBot {
-	return &bayanBot{
+	b := &bayanBot{
 		token:          token,
 		logger:         logger,
 		store:          store,
 		kekReplyChance: cfg.KekReplyChance,
 		showSimilarity: cfg.ShowSimilarity,
 	}
+	if ocr := match.NewTesseractOCR(); ocr.Available() {
+		b.ocr = ocr
+		b.ocrSlots = make(chan struct{}, 2)
+	} else {
+		logger.Warn("image OCR disabled: tesseract not in PATH")
+	}
+	return b
 }
 
 func (b *bayanBot) startCmd(ctx context.Context, api *bot.Bot, update *models.Update) {
@@ -55,13 +65,26 @@ func (b *bayanBot) startCmd(ctx context.Context, api *bot.Bot, update *models.Up
 	}
 }
 
+func selectPhoto(photos []models.PhotoSize) models.PhotoSize {
+	const target = 640
+	var best models.PhotoSize
+	for i, p := range photos {
+		size := max(p.Width, p.Height)
+		bestSize := max(best.Width, best.Height)
+		if i == 0 || (bestSize < target && size > bestSize) || (size >= target && size < bestSize) {
+			best = p
+		}
+	}
+	return best
+}
+
 func (b *bayanBot) processMessage(ctx context.Context, api *bot.Bot, update *models.Update) {
 	if update.Message == nil {
 		return
 	}
 
 	if len(update.Message.Photo) > 0 {
-		err := b.processPicture(ctx, api, update.Message, update.Message.Photo[0])
+		err := b.processPicture(ctx, api, update.Message, selectPhoto(update.Message.Photo))
 		if err != nil {
 			b.logger.Error("failed to process pictures", zap.Error(err))
 		}
@@ -137,40 +160,49 @@ func (b *bayanBot) hashPicture(ctx context.Context, api *bot.Bot, pic models.Pho
 	if err != nil {
 		return match.Picture{}, fmt.Errorf("failed to decode image: %w", err)
 	}
-	return match.Fingerprint(img)
+	return b.fingerprintPicture(ctx, img)
 }
 
-func pictureMatchFilter(pic match.Picture, currentID int) func(*storage.MessagePicture) (int, bool, error) {
-	return func(msg *storage.MessagePicture) (int, bool, error) {
-		if msg.ID >= currentID {
-			return 0, false, nil
+func (b *bayanBot) fingerprintPicture(ctx context.Context, img image.Image) (match.Picture, error) {
+	fingerprint, err := match.Fingerprint(img)
+	if err != nil {
+		return match.Picture{}, err
+	}
+	if b.ocr == nil {
+		return fingerprint, nil
+	}
+	if b.ocrSlots != nil {
+		select {
+		case b.ocrSlots <- struct{}{}:
+			defer func() { <-b.ocrSlots }()
+		case <-ctx.Done():
+			b.logger.Warn("canceled waiting for OCR slot", zap.Error(ctx.Err()))
+			return fingerprint, nil
+		}
+	}
+	text, err := b.ocr.ExtractText(ctx, img)
+	if err != nil {
+		b.logger.Warn("failed to extract image text", zap.Error(err))
+		return fingerprint, nil
+	}
+	fingerprint.TextLen = text.Len
+	fingerprint.TextHash = text.Hash
+	return fingerprint, nil
+}
+
+func pictureMatchFilter(pic match.Picture, currentID int, mode storage.SearchMode) func(*storage.MessagePicture) (match.Result, error) {
+	return func(msg *storage.MessagePicture) (match.Result, error) {
+		if msg.ID == currentID || (mode == storage.BestAutomatic && msg.ID > currentID) {
+			return match.Result{}, nil
 		}
 		score, err := match.Compare(pic, msg.Picture)
-		return score.P, err == nil && score.Duplicate(), err
-	}
-}
-
-func (b *bayanBot) comparePictureMatchFilter(dHash *goimagehash.ImageHash, excludedMessageID int) func(*storage.MessagePicture) (int, bool, error) {
-	return func(msg *storage.MessagePicture) (dist int, ok bool, err error) {
-		if msg.ID == excludedMessageID {
-			return 0, false, nil
-		}
-
-		dist, err = dHash.Distance(msg.DHash)
 		if err != nil {
-			return 0, false, fmt.Errorf("failed to get distance: %w", err)
+			return match.Result{}, err
 		}
-
-		if dist < 15 {
-			b.logger.Debug(
-				"found similar message",
-				zap.Int("distance", dist),
-				zap.Int("id", msg.ID),
-			)
-			return dist, true, nil
+		if mode == storage.AllSimilar {
+			return score.Comparison(), nil
 		}
-
-		return dist, false, nil
+		return score.Automatic(), nil
 	}
 }
 
@@ -179,7 +211,8 @@ func (b *bayanBot) processPicture(ctx context.Context, api *bot.Bot, msg *models
 	if err != nil {
 		return err
 	}
-	similar, err := b.store.FindMsgPictureFilter(msg.Chat.ID, 1, pictureMatchFilter(fingerprint, msg.ID))
+	filter := pictureMatchFilter(fingerprint, msg.ID, storage.BestAutomatic)
+	similar, err := b.store.FindMsgPictureFilter(msg.Chat.ID, storage.BestAutomatic, filter)
 	if err != nil {
 		return fmt.Errorf("failed to find similar messages: %w", err)
 	}
@@ -189,13 +222,18 @@ func (b *bayanBot) processPicture(ctx context.Context, api *bot.Bot, msg *models
 	return b.store.SaveMessagePicture(msg, fingerprint)
 }
 
-func (b *bayanBot) replyBayan(ctx context.Context, api *bot.Bot, msg *models.Message, similar *storage.SimilarMessage) error {
-	chatID := (similar.Msg.ChatID + 1000000000000) * -1
-	var text string
+func messageURL(msg *storage.Message) string {
+	return fmt.Sprintf("https://t.me/c/%d/%d", -msg.ChatID-1000000000000, msg.ID)
+}
+
+func (b *bayanBot) replyMatch(ctx context.Context, api *bot.Bot, msg *models.Message, similar *storage.SimilarMessage) error {
+	label := "Баян"
+	if similar.Kind == match.Related {
+		label = "Похоже"
+	}
+	text := fmt.Sprintf("[%s](%s)", label, messageURL(similar.Msg))
 	if b.showSimilarity {
-		text = fmt.Sprintf("[Баян](https://t.me/c/%d/%d) (distance: %d)\n", chatID, similar.Msg.ID, similar.Distance)
-	} else {
-		text = fmt.Sprintf("[Баян](https://t.me/c/%d/%d)\n", chatID, similar.Msg.ID)
+		text += fmt.Sprintf(" (distance: %d)", similar.Distance)
 	}
 
 	_, err := api.SendMessage(ctx, &bot.SendMessageParams{
@@ -217,33 +255,12 @@ func (b *bayanBot) comparePicture(ctx context.Context, api *bot.Bot, msg *models
 		return fmt.Errorf("failed to hash pictures: %w", err)
 	}
 
-	// Will find all similar messages
-	similar, err := b.store.FindMsgPictureFilter(
-		msg.Chat.ID,
-		0,
-		b.comparePictureMatchFilter(fingerprint.DHash, msg.ReplyToMessage.ID),
-	)
+	filter := pictureMatchFilter(fingerprint, msg.ReplyToMessage.ID, storage.AllSimilar)
+	similar, err := b.store.FindMsgPictureFilter(msg.Chat.ID, storage.AllSimilar, filter)
 	if err != nil {
 		return fmt.Errorf("failed to find similar messages: %w", err)
 	}
-
-	if len(similar) > 0 {
-		err := b.replySimilar(ctx, api, msg, similar)
-		if err != nil {
-			return fmt.Errorf("failed to reply bayan: %w", err)
-		}
-	} else {
-		_, err = api.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:          msg.Chat.ID,
-			Text:            "Похожих постов не видел",
-			ReplyParameters: &models.ReplyParameters{MessageID: msg.ID},
-		})
-		if err != nil {
-			return fmt.Errorf("failed to send message: %w", err)
-		}
-	}
-
-	return nil
+	return b.replyComparison(ctx, api, msg, similar)
 }
 
 func (b *bayanBot) compareCmd(ctx context.Context, api *bot.Bot, update *models.Update) {
@@ -260,7 +277,7 @@ func (b *bayanBot) compareCmd(ctx context.Context, api *bot.Bot, update *models.
 	}
 
 	if len(update.Message.ReplyToMessage.Photo) > 0 {
-		err := b.comparePicture(ctx, api, update.Message, update.Message.ReplyToMessage.Photo[0])
+		err := b.comparePicture(ctx, api, update.Message, selectPhoto(update.Message.ReplyToMessage.Photo))
 		if err != nil {
 			b.logger.Error("failed to process pictures", zap.Error(err))
 		}
@@ -284,26 +301,6 @@ func (b *bayanBot) compareCmd(ctx context.Context, api *bot.Bot, update *models.
 			b.logger.Error("failed to send message", zap.Error(err))
 		}
 	}
-}
-
-func (b *bayanBot) replySimilar(ctx context.Context, api *bot.Bot, msg *models.Message, similar []*storage.SimilarMessage) error {
-	var text strings.Builder
-	text.WriteString("Что-то похожее:\n")
-	for _, s := range similar {
-		chatID := (s.Msg.ChatID + 1000000000000) * -1
-		fmt.Fprintf(&text, "- https://t.me/c/%d/%d\n", chatID, s.Msg.ID)
-	}
-
-	_, err := api.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID:          msg.Chat.ID,
-		Text:            text.String(),
-		ReplyParameters: &models.ReplyParameters{MessageID: msg.ID},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
-	}
-
-	return nil
 }
 
 func hashPicFile(path string) (pHash, dHash *goimagehash.ImageHash, err error) {
@@ -461,39 +458,23 @@ func averageVideoHashDistance(left, right *storage.VideoHashes) (int, error) {
 	return distance / 4, nil
 }
 
-func videoMatches(distance int) bool { return distance < 10 }
-
-func (b *bayanBot) processVideoMatchFilter(hashes *storage.VideoHashes, currentID int) func(*storage.MessageVideo) (int, bool, error) {
-	return func(msg *storage.MessageVideo) (int, bool, error) {
-		if msg.Msg.ID >= currentID {
-			return 0, false, nil
+func videoMatchFilter(p, d *storage.VideoHashes, currentID int, mode storage.SearchMode) func(*storage.MessageVideo) (match.Result, error) {
+	return func(msg *storage.MessageVideo) (match.Result, error) {
+		if msg.Msg.ID == currentID || (mode == storage.BestAutomatic && msg.Msg.ID > currentID) {
+			return match.Result{}, nil
 		}
-		distance, err := averageVideoHashDistance(hashes, &msg.PHashes)
+		distance, err := averageVideoHashDistance(p, &msg.PHashes)
 		if err != nil {
-			return 0, false, err
+			return match.Result{}, err
 		}
-		if videoMatches(distance) {
-			b.logger.Debug("found similar message", zap.Int("distance", distance), zap.Int("id", msg.Msg.ID))
-			return distance, true, nil
+		if mode == storage.BestAutomatic {
+			return match.Video(distance), nil
 		}
-		return distance, false, nil
-	}
-}
-
-func (b *bayanBot) compareVideoMatchFilter(hashes *storage.VideoHashes, excludedMessageID int) func(*storage.MessageVideo) (int, bool, error) {
-	return func(msg *storage.MessageVideo) (int, bool, error) {
-		if msg.Msg.ID == excludedMessageID {
-			return 0, false, nil
-		}
-		distance, err := averageVideoHashDistance(hashes, &msg.DHashes)
+		delta, err := averageVideoHashDistance(d, &msg.DHashes)
 		if err != nil {
-			return 0, false, err
+			return match.Result{}, err
 		}
-		if distance < 15 {
-			b.logger.Debug("found similar message", zap.Int("distance", distance), zap.Int("id", msg.Msg.ID))
-			return distance, true, nil
-		}
-		return distance, false, nil
+		return (match.Distance{P: distance, D: delta}).Comparison(), nil
 	}
 }
 
@@ -502,36 +483,14 @@ func (b *bayanBot) saveMatch(ctx context.Context, api *bot.Bot, message *models.
 		return nil
 	}
 
-	err := b.replyBayan(ctx, api, message, similar[0])
+	err := b.replyMatch(ctx, api, message, similar[0])
 	if err != nil {
 		return fmt.Errorf("failed to reply bayan: %w", err)
 	}
 
-	err = b.store.SaveBayanEvent(message.Chat.ID, message.ID, message.From.ID, similar[0].Msg.ID, similar[0].Distance)
+	err = b.store.SaveBayanEvent(message, similar[0])
 	if err != nil {
 		return fmt.Errorf("failed to save bayan event: %w", err)
-	}
-
-	return nil
-}
-
-func (b *bayanBot) replyVideoComparison(ctx context.Context, api *bot.Bot, message *models.Message, similar []*storage.SimilarMessage) error {
-	if len(similar) > 0 {
-		err := b.replySimilar(ctx, api, message, similar)
-		if err != nil {
-			return fmt.Errorf("failed to reply bayan: %w", err)
-		}
-
-		return nil
-	}
-
-	_, err := api.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID:          message.Chat.ID,
-		Text:            "Похожих постов не видел",
-		ReplyParameters: &models.ReplyParameters{MessageID: message.ID},
-	})
-	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
 	}
 
 	return nil
@@ -591,8 +550,8 @@ func (b *bayanBot) processVideo(ctx context.Context, api *bot.Bot, message *mode
 
 	similar, err := b.store.FindMsgVideoFilter(
 		message.Chat.ID,
-		1,
-		b.processVideoMatchFilter(framesPHashes, message.ID),
+		storage.BestAutomatic,
+		videoMatchFilter(framesPHashes, framesDHashes, message.ID, storage.BestAutomatic),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to find similar messages: %w", err)
@@ -620,26 +579,21 @@ func (b *bayanBot) compareVideo(ctx context.Context, api *bot.Bot, message *mode
 		return b.comparePicture(ctx, api, message, *video.Thumbnail)
 	}
 
-	_, framesDHashes, err := b.hashVideo(ctx, api, video)
+	framesPHashes, framesDHashes, err := b.hashVideo(ctx, api, video)
 	if err != nil {
 		return fmt.Errorf("failed to hash video: %w", err)
 	}
 
 	similar, err := b.store.FindMsgVideoFilter(
 		message.Chat.ID,
-		0,
-		b.compareVideoMatchFilter(framesDHashes, message.ReplyToMessage.ID),
+		storage.AllSimilar,
+		videoMatchFilter(framesPHashes, framesDHashes, message.ReplyToMessage.ID, storage.AllSimilar),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to find similar messages: %w", err)
 	}
 
-	err = b.replyVideoComparison(ctx, api, message, similar)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return b.replyComparison(ctx, api, message, similar)
 }
 
 func Run(ctx context.Context, token string, store *storage.Storage, logger *zap.Logger, config Config) error {

@@ -2,12 +2,16 @@ package bayan
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/corona10/goimagehash"
@@ -38,7 +42,7 @@ func TestBayanDetectionFromTelegramCases(t *testing.T) {
 		{botReplyID: 609276, originalID: 604440, want: duplicatePicture},
 		{botReplyID: 609149, originalID: 474240, want: duplicatePicture},
 		{botReplyID: 607015, originalID: 322262, want: sameTemplate},
-		{botReplyID: 606654, originalID: 241418, want: distinctPicture, knownIssue: "current false positive"},
+		{botReplyID: 606654, originalID: 241418, want: distinctPicture},
 		{botReplyID: 606571, originalID: 504540, want: duplicatePicture},
 		{botReplyID: 606551, originalID: 163523, want: distinctPicture},
 		{botReplyID: 606020, originalID: 284718, want: distinctPicture},
@@ -56,7 +60,7 @@ func TestBayanDetectionFromTelegramCases(t *testing.T) {
 	for _, test := range tests {
 		current := fmt.Sprintf("%d-current.jpg", test.botReplyID)
 		original := fmt.Sprintf("%d-original.jpg", test.botReplyID)
-		score := compareImages(t, current, original, false)
+		score := compareImages(t, current, original)
 		validation.record(test.want, score.Duplicate())
 		if score.Duplicate() != (test.want == duplicatePicture) {
 			if test.knownIssue == "" {
@@ -80,7 +84,7 @@ func requireUnlockedBayanCorpus(t *testing.T) {
 		t.Fatalf("read review manifest: %v", err)
 	}
 	if bytes.HasPrefix(data, []byte("\x00GITCRYPT\x00")) {
-		if os.Getenv("BAYAN_EVALUATE") != "" {
+		if os.Getenv("BAYAN_EVALUATE") == "1" {
 			t.Fatal("release evaluation requires git-crypt unlock")
 		}
 		t.Skip("Bayan regression corpus is encrypted; run git-crypt unlock")
@@ -135,9 +139,6 @@ func testBayanReviewManifest(t *testing.T) {
 	}
 
 	evaluate(t, reviews)
-	if os.Getenv("BAYAN_EVALUATE") != "" {
-		checkUnreportedPairs(t, reviews)
-	}
 }
 
 func validateBayanReview(t *testing.T, review bayanReview, seen map[int]struct{}) {
@@ -216,46 +217,104 @@ func cachedFixtureHash(t *testing.T, fixture string, cache map[string]*goimageha
 	return hash
 }
 
-func compareImages(t *testing.T, current, original string, thumbnail bool) match.Distance {
+func compareImages(t *testing.T, current, original string) match.Distance {
 	t.Helper()
-	score, err := match.Compare(imageFixture(t, current, thumbnail), imageFixture(t, original, thumbnail))
+	load := func(name string) match.Picture {
+		p, err := imageFixture(t.Context(), name, 0, nil)
+		if err != nil {
+			t.Fatalf("fingerprint %q: %v", name, err)
+		}
+		return p
+	}
+	return comparePictures(t, load(current), load(original))
+}
+
+func comparePictures(t *testing.T, current, original match.Picture) match.Distance {
+	t.Helper()
+	score, err := match.Compare(current, original)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return score
 }
 
-func imageFixture(t *testing.T, name string, thumbnail bool) match.Picture {
-	t.Helper()
+func imageFixture(ctx context.Context, name string, size uint, ocr match.TextExtractor) (match.Picture, error) {
 	f, err := os.Open(filepath.Join("testdata", "bayan", name))
 	if err != nil {
-		t.Fatal(err)
+		return match.Picture{}, err
 	}
 	defer func() { _ = f.Close() }()
 	img, err := jpeg.Decode(f)
 	if err != nil {
-		t.Fatal(err)
+		return match.Picture{}, err
 	}
-	if thumbnail {
-		var buf bytes.Buffer
-		if err := jpeg.Encode(&buf, resize.Thumbnail(90, 90, img, resize.Lanczos3), &jpeg.Options{Quality: 75}); err != nil {
-			t.Fatal(err)
-		}
-		img, err = jpeg.Decode(&buf)
+	if size != 0 {
+		img, err = simulatedPhoto(img, size)
 		if err != nil {
-			t.Fatal(err)
+			return match.Picture{}, err
 		}
 	}
 	p, err := match.Fingerprint(img)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || ocr == nil {
+		return p, err
 	}
-	return p
+	text, err := ocr.ExtractText(ctx, img)
+	if err != nil {
+		return match.Picture{}, fmt.Errorf("extract text: %w", err)
+	}
+	p.TextLen, p.TextHash = text.Len, text.Hash
+	return p, nil
+}
+
+func simulatedPhoto(img image.Image, size uint) (image.Image, error) {
+	img = resize.Thumbnail(size, size, img, resize.Lanczos3)
+	// Only the historical thumbnail benchmark includes an extra JPEG round trip.
+	if size != 90 {
+		return img, nil
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 75}); err != nil {
+		return nil, err
+	}
+	return jpeg.Decode(&buf)
+}
+
+// Fingerprint each content-addressed path once per resolution. Bound concurrent
+// Tesseract processes as well as the number of decoded images held in memory.
+func fixturePictures(t *testing.T, reviews []bayanReview, size uint, ocr match.TextExtractor) map[string]*match.Picture {
+	t.Helper()
+	cache := make(map[string]*match.Picture)
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	for _, r := range reviews {
+		for _, f := range []bayanFixture{r.CurrentFixture, r.OriginalFixture} {
+			name := f.Fixtures[0]
+			if f.Type != "image" || cache[name] != nil {
+				continue
+			}
+			p := new(match.Picture)
+			cache[name] = p
+			slots <- struct{}{}
+			wg.Go(func() {
+				defer func() { <-slots }()
+				var err error
+				*p, err = imageFixture(t.Context(), name, size, ocr)
+				if err != nil {
+					t.Errorf("fingerprint %q at size %d: %v", name, size, err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+	return cache
 }
 
 // If A and C were each reviewed as duplicates of B, compare A and C
 // directly. These inferred labels are not part of the manual release gate.
-func checkUnreportedPairs(t *testing.T, reviews []bayanReview) {
+func checkUnreportedPairs(t *testing.T, reviews []bayanReview, full map[string]*match.Picture) {
 	neighbors := make(map[int][]int)
 	files := make(map[int]string)
 	for _, r := range reviews {
@@ -271,7 +330,7 @@ func checkUnreportedPairs(t *testing.T, reviews []bayanReview) {
 	for _, ids := range neighbors {
 		for i, a := range ids {
 			for _, b := range ids[:i] {
-				score := compareImages(t, files[a], files[b], false)
+				score := comparePictures(t, *full[files[a]], *full[files[b]])
 				inferred.record(duplicatePicture, score.Duplicate())
 				if !score.Duplicate() {
 					t.Logf("possible missed duplicate: %d vs %d (%+v)", a, b, score)
@@ -307,6 +366,39 @@ func (m metrics) report(t *testing.T, name string) {
 		name, m.tp, m.fn, fp, m.distinctFP, m.relatedFP, m.tn, precision, recall)
 }
 
+type predictions struct{ duplicate, related, distinct int }
+
+type imageMetrics struct {
+	metrics
+	rows map[pictureDetection]predictions
+}
+
+func (m *imageMetrics) recordImage(want pictureDetection, score match.Distance) {
+	if m.rows == nil {
+		m.rows = make(map[pictureDetection]predictions)
+	}
+	m.record(want, score.Duplicate())
+	row := m.rows[want]
+	switch score.Automatic().Kind {
+	case match.Duplicate:
+		row.duplicate++
+	case match.Related:
+		row.related++
+	default:
+		row.distinct++
+	}
+	m.rows[want] = row
+}
+
+func (m imageMetrics) report(t *testing.T, name string) {
+	m.metrics.report(t, name)
+	t.Logf("%s: actual -> duplicate / related / distinct", name)
+	for _, label := range []pictureDetection{duplicatePicture, sameTemplate, distinctPicture} {
+		row := m.rows[label]
+		t.Logf("  %s -> %d / %d / %d", label, row.duplicate, row.related, row.distinct)
+	}
+}
+
 type failures map[string]bool
 
 func knownFailures(t *testing.T) failures {
@@ -316,7 +408,7 @@ func knownFailures(t *testing.T) failures {
 	}
 	known := make(failures)
 	for id := range strings.FieldsSeq(string(data)) {
-		if strings.HasPrefix(id, "thumbnail:") && os.Getenv("BAYAN_EVALUATE") == "" {
+		if strings.HasPrefix(id, "thumbnail:") && os.Getenv("BAYAN_EVALUATE") != "1" {
 			continue
 		}
 		known[id] = true
@@ -338,7 +430,9 @@ func (known failures) check(t *testing.T, mode string, r bayanReview, reply bool
 
 func evaluate(t *testing.T, reviews []bayanReview) {
 	known := knownFailures(t)
-	var video, legacy, strict, global, production, thumb metrics
+	var video, legacy, strict, global metrics
+	var production imageMetrics
+	full := fixturePictures(t, reviews, 0, nil)
 	cache := make(map[string]*goimagehash.ImageHash)
 
 	for _, r := range reviews {
@@ -351,25 +445,21 @@ func evaluate(t *testing.T, reviews []bayanReview) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			video.record(r.Classification, videoMatches(dist))
-			known.check(t, "video", r, videoMatches(dist))
+			duplicate := match.Video(dist).Kind == match.Duplicate
+			video.record(r.Classification, duplicate)
+			known.check(t, "video", r, duplicate)
 			continue
 		}
 
-		score := compareImages(t, a.Fixtures[0], b.Fixtures[0], false)
+		current, original := a.Fixtures[0], b.Fixtures[0]
+		score := comparePictures(t, *full[current], *full[original])
 		legacy.record(r.Classification, score.P < 10)
 		strict.record(r.Classification, score.P < 8)
-		old := score
-		old.Related = false
+		old := match.Distance{P: score.P, D: score.D}
 		global.record(r.Classification, old.Duplicate())
 		known.check(t, "global", r, old.Duplicate())
-		production.record(r.Classification, score.Duplicate())
+		production.recordImage(r.Classification, score)
 		known.check(t, "image", r, score.Duplicate())
-		if os.Getenv("BAYAN_EVALUATE") != "" {
-			small := compareImages(t, a.Fixtures[0], b.Fixtures[0], true)
-			thumb.record(r.Classification, small.Duplicate())
-			known.check(t, "thumbnail", r, small.Duplicate())
-		}
 	}
 
 	legacy.report(t, "legacy p<10")
@@ -377,19 +467,81 @@ func evaluate(t *testing.T, reviews []bayanReview) {
 	global.report(t, "historical rows p<10 d<15")
 	production.report(t, "images with regions")
 	video.report(t, "video frames")
-	if os.Getenv("BAYAN_EVALUATE") != "" {
-		thumb.report(t, "simulated 90px thumbnails")
+	if os.Getenv("BAYAN_EVALUATE") == "1" {
+		evaluatePhotoSizes(t, reviews, full, known)
+		checkUnreportedPairs(t, reviews, full)
 	}
 
 	for key := range known {
 		t.Errorf("resolved or missing failure: %s", key)
 	}
-	checkReleaseLimits(t, production, video)
+	checkReleaseLimits(t, production.metrics, video)
+}
+
+func evaluatePhotoSizes(t *testing.T, reviews []bayanReview, full map[string]*match.Picture, known failures) {
+	thumbnails := fixturePictures(t, reviews, 90, nil)
+	var thumb metrics
+	var mixed imageMetrics
+	for _, r := range reviews {
+		if r.CurrentFixture.Type != "image" {
+			continue
+		}
+		current, original := r.CurrentFixture.Fixtures[0], r.OriginalFixture.Fixtures[0]
+		oldPhoto := thumbnails[original]
+		small := comparePictures(t, *thumbnails[current], *oldPhoto)
+		thumb.record(r.Classification, small.Duplicate())
+		known.check(t, "thumbnail", r, small.Duplicate())
+
+		row := match.Picture{PHash: oldPhoto.PHash, DHash: oldPhoto.DHash}
+		mixed.recordImage(r.Classification, comparePictures(t, *full[current], row))
+	}
+	thumb.report(t, "simulated 90px thumbnails")
+	mixed.report(t, "full resolution vs legacy 90px rows")
+	if mixed.tp != 275 || mixed.fn != 0 {
+		t.Errorf("legacy rows: got %d true positives and %d misses, want 275 and 0", mixed.tp, mixed.fn)
+	}
+
+	ocr := match.NewTesseractOCR()
+	if !ocr.Available() {
+		t.Log("skipping OCR evaluation: tesseract not in PATH")
+		return
+	}
+	photos := fixturePictures(t, reviews, 800, ocr)
+	var visual metrics
+	var withOCR imageMetrics
+	for _, r := range reviews {
+		if r.CurrentFixture.Type != "image" {
+			continue
+		}
+		current, original := *photos[r.CurrentFixture.Fixtures[0]], *photos[r.OriginalFixture.Fixtures[0]]
+		score := comparePictures(t, current, original)
+		withOCR.recordImage(r.Classification, score)
+
+		// Compare at the same resolution to separate resizing effects from OCR.
+		current.TextLen, current.TextHash = 0, nil
+		original.TextLen, original.TextHash = 0, nil
+		baseline := comparePictures(t, current, original)
+		visual.record(r.Classification, baseline.Duplicate())
+		if r.Classification == duplicatePicture && !score.Duplicate() {
+			t.Logf("missed duplicate at 800px: %d (visual=%+v OCR=%+v)", r.BotReplyID, baseline, score)
+		}
+	}
+	visual.report(t, "simulated 800px visual only")
+	withOCR.report(t, "images with regions + OCR")
+	checkOCRReleaseLimits(t, withOCR)
+}
+
+func checkOCRReleaseLimits(t *testing.T, withOCR imageMetrics) {
+	t.Helper()
+	if withOCR.tp != 275 || withOCR.fn != 0 || withOCR.distinctFP > 2 || withOCR.relatedFP > 18 {
+		t.Errorf("OCR release limits exceeded: tp=%d fn=%d distinctFP=%d relatedFP=%d",
+			withOCR.tp, withOCR.fn, withOCR.distinctFP, withOCR.relatedFP)
+	}
 }
 
 func checkReleaseLimits(t *testing.T, production, video metrics) {
 	t.Helper()
-	if production.distinctFP > 10 || production.relatedFP > 25 || production.tp < 275 || video.tp < 135 {
+	if production.distinctFP > 2 || production.relatedFP > 22 || production.tp < 275 || video.tp < 135 {
 		t.Error("corpus release limits exceeded")
 	}
 }
