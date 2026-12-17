@@ -141,10 +141,10 @@ func checkComparisonRows(t *testing.T, text string, hits []*storage.SimilarMessa
 		t.Fatalf("unexpected result count: %s", text)
 	}
 	names := []string{"Аня &lt;&amp;&gt; Иванова", "ID 8"}
-	labels := []string{"Визуально похоже", "Баян", "Тот же шаблон"}
+	suffixes := []string{" — Визуально похоже", "", " — Тот же шаблон"}
 	for i, row := range rows[1:] {
-		want := fmt.Sprintf(`<a href="%s">%02d.03.2024</a> · %s — %s (расстояние: %d)`,
-			messageURL(hits[i].Msg), i+1, names[i%2], labels[i%3], i)
+		want := fmt.Sprintf(`<a href="%s">%02d.03.2024</a> · %s%s (расстояние: %d)`,
+			messageURL(hits[i].Msg), i+1, names[i%2], suffixes[i%3], i)
 		if row != want {
 			t.Errorf("row %d: got %q, want %q", i, row, want)
 		}

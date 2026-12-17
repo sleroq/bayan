@@ -32,15 +32,13 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 		m := hit.Msg
 		name := names[m.UserID]
 
-		label := "Визуально похоже"
+		fmt.Fprintf(&text, "%s · %s", messageLink(m, m.SentDate.Format("02.01.2006")), html.EscapeString(name))
 		switch hit.Kind {
-		case match.Duplicate:
-			label = "Баян"
+		case match.Similar:
+			text.WriteString(" — Визуально похоже")
 		case match.Related:
-			label = "Тот же шаблон"
+			text.WriteString(" — Тот же шаблон")
 		}
-		fmt.Fprintf(&text, "%s · %s — %s",
-			messageLink(m, m.SentDate.Format("02.01.2006")), html.EscapeString(name), label)
 		if b.showSimilarity {
 			fmt.Fprintf(&text, " (расстояние: %d)", hit.Distance)
 		}
