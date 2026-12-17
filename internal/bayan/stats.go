@@ -33,7 +33,7 @@ func (b *bayanBot) replyStats(ctx context.Context, api *bot.Bot, msg *models.Mes
 		ids[i] = user.UserID
 	}
 	names := b.senderNames(ctx, api, msg.Chat.ID, ids)
-	_, err = b.sendComparison(ctx, api, msg, formatStats(stats.TopUsers, names))
+	_, err = b.sendComparison(ctx, api, msg, formatStats(msg.Chat.ID, stats, names))
 	return err
 }
 
@@ -49,7 +49,22 @@ func statsSince(text string) time.Time {
 	return time.Time{}
 }
 
-func formatStats(users []storage.UserStat, names map[int]string) string {
+func formatStats(chatID int64, stats storage.ChatStats, names map[int]string) string {
+	var text strings.Builder
+	text.WriteString(formatRanking(stats.TopUsers, names))
+	if len(stats.TopPosts) > 0 {
+		text.WriteString("\n\n<b>Самые повторяемые посты:</b>")
+		for i, post := range stats.TopPosts {
+			msg := &storage.Message{ChatID: int(chatID), ID: post.MessageID}
+			link := messageLink(msg, fmt.Sprintf("№%d", post.MessageID))
+			fmt.Fprintf(&text, "\n%d. %s — %d", i+1, link, post.Count)
+		}
+	}
+	fmt.Fprintf(&text, "\n\nВсего в индексе: картинок — %d, видео — %d", stats.Pictures, stats.Videos)
+	return text.String()
+}
+
+func formatRanking(users []storage.UserStat, names map[int]string) string {
 	if len(users) == 0 {
 		return fmt.Sprintf("Для рейтинга нужно от %d медиапостов и хотя бы один баян за период.", storage.MinStatsPosts)
 	}

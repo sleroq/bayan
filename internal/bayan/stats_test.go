@@ -21,20 +21,27 @@ func TestStatsCmd(t *testing.T) {
 	b := seedStats(t, chatID)
 
 	const user = `1. <a href="tg://user?id=7">Аня &amp; Ко</a> — `
+	const post = "\n\n<b>Самые повторяемые посты:</b>\n" + `1. <a href="https://t.me/c/123/11">№11</a> — `
+	const index = "\n\nВсего в индексе: картинок — 11, видео — 11"
+	const all = user + "13.6% (3/22)" + post + "3" + index
+	const month = user + "9.5% (2/21)" + post + "2" + index
+	const week = user + "5% (1/20)" + post + "1" + index
+	const empty = "Для рейтинга нужно от 20 медиапостов и хотя бы один баян за период."
+
 	for _, tc := range []struct {
 		cmd       string
 		chat      int64
 		want      string
 		ephemeral bool
 	}{
-		{"/stats", chatID, user + "13.6% (3/22)", false},
-		{"/stats month", chatID, user + "9.5% (2/21)", true},
-		{"/stats 30d", chatID, user + "9.5% (2/21)", false},
-		{"/stats week", chatID, user + "5% (1/20)", false},
-		{"/stats@bot", chatID, user + "13.6% (3/22)", false},
-		{"/stats@bayan 7d", chatID, user + "5% (1/20)", false},
-		{"/stats all", chatID, user + "13.6% (3/22)", false},
-		{"/stats", -123, "Для рейтинга нужно от 20 медиапостов и хотя бы один баян за период.", false},
+		{"/stats", chatID, all, false},
+		{"/stats month", chatID, month, true},
+		{"/stats 30d", chatID, month, false},
+		{"/stats week", chatID, week, false},
+		{"/stats@bot", chatID, all, false},
+		{"/stats@bayan 7d", chatID, week, false},
+		{"/stats all", chatID, all, false},
+		{"/stats", -123, empty + "\n\nВсего в индексе: картинок — 0, видео — 0", false},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			msg := &models.Message{
