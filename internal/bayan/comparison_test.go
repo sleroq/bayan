@@ -12,7 +12,48 @@ import (
 	"github.com/go-telegram/bot/models"
 	"github.com/sleroq/bayan/internal/match"
 	"github.com/sleroq/bayan/internal/storage"
+	"go.uber.org/zap"
 )
+
+func ephemeralServer(t *testing.T, calls *[]string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*calls = append(*calls, r.URL.Path)
+		switch r.URL.Path {
+		case "/bottest/sendMessage":
+			if r.FormValue("ephemeral_message_parameters") != `{"receiver_user_id":7}` || r.FormValue("reply_parameters") != `{"ephemeral_message_id":42}` {
+				t.Errorf("unexpected reply: %v", r.Form)
+			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"ephemeral_message_id":51}}`)
+		case "/bottest/editEphemeralMessageText":
+			if r.FormValue("receiver_user_id") != "7" || r.FormValue("ephemeral_message_id") != "51" || r.FormValue("text") != "Не удалось сравнить" {
+				t.Errorf("unexpected edit: %v", r.Form)
+			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected call %s", r.URL.Path)
+		}
+	}))
+}
+
+func TestEphemeralCompare(t *testing.T) {
+	var calls []string
+	server := ephemeralServer(t, &calls)
+	defer server.Close()
+	api, err := bot.New("test", bot.WithSkipGetMe(), bot.WithServerURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := bayanBot{logger: zap.NewNop()}
+	msg := &models.Message{Chat: models.Chat{ID: -123}, From: &models.User{ID: 7}, EphemeralMessageID: 42}
+	b.compareCmd(t.Context(), api, &models.Update{Message: msg})
+	msg.ReplyToMessage = &models.Message{Video: &models.Video{FileSize: 30 << 20}}
+	b.compareCmd(t.Context(), api, &models.Update{Message: msg})
+	server.Close()
+	if strings.Join(calls, ",") != "/bottest/sendMessage,/bottest/sendMessage,/bottest/editEphemeralMessageText" {
+		t.Fatalf("unexpected calls: %v", calls)
+	}
+}
 
 func TestReplyComparison(t *testing.T) {
 	const chatID = -1000000000123
@@ -37,10 +78,10 @@ func TestReplyComparison(t *testing.T) {
 	}
 
 	b := bayanBot{showSimilarity: true}
-	if err := b.replyComparison(t.Context(), api, msg, hits); err != nil {
+	if err := b.replyComparison(t.Context(), api, msg, 0, hits); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.replyComparison(t.Context(), api, msg, nil); err != nil {
+	if err := b.replyComparison(t.Context(), api, msg, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 

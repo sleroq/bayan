@@ -13,7 +13,7 @@ import (
 	"github.com/sleroq/bayan/internal/storage"
 )
 
-func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *models.Message, similar []*storage.SimilarMessage) error {
+func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, similar []*storage.SimilarMessage) error {
 	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
@@ -49,13 +49,53 @@ func (b *bayanBot) replyComparison(ctx context.Context, api *bot.Bot, msg *model
 		text.WriteByte('\n')
 	}
 
-	_, err := api.SendMessage(ctx, &bot.SendMessageParams{
+	result := strings.TrimSuffix(text.String(), "\n")
+	if pendingID != 0 {
+		return editComparison(ctx, api, msg, pendingID, result)
+	}
+	_, err := sendComparison(ctx, api, msg, result)
+	return err
+}
+
+// Telegram allows only 15 seconds to reply to an ephemeral command.
+func acknowledgeComparison(ctx context.Context, api *bot.Bot, msg *models.Message) (int, error) {
+	if msg.EphemeralMessageID == 0 {
+		return 0, nil
+	}
+	pending, err := sendComparison(ctx, api, msg, "Сравниваю…")
+	if err != nil {
+		return 0, err
+	}
+	if pending.EphemeralMessageID == 0 {
+		return 0, fmt.Errorf("missing ephemeral comparison reply ID")
+	}
+	return pending.EphemeralMessageID, nil
+}
+
+func sendComparison(ctx context.Context, api *bot.Bot, msg *models.Message, text string) (*models.Message, error) {
+	params := &bot.SendMessageParams{
 		ChatID:              msg.Chat.ID,
-		Text:                strings.TrimSuffix(text.String(), "\n"),
+		Text:                text,
 		ParseMode:           models.ParseModeHTML,
 		ReplyParameters:     &models.ReplyParameters{MessageID: msg.ID},
 		LinkPreviewOptions:  &models.LinkPreviewOptions{IsDisabled: new(true)},
 		DisableNotification: true,
+	}
+	if msg.EphemeralMessageID != 0 {
+		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: msg.From.ID}
+		params.ReplyParameters = &models.ReplyParameters{EphemeralMessageID: msg.EphemeralMessageID}
+	}
+	return api.SendMessage(ctx, params)
+}
+
+func editComparison(ctx context.Context, api *bot.Bot, msg *models.Message, pendingID int, text string) error {
+	_, err := api.EditEphemeralMessageText(ctx, &bot.EditEphemeralMessageTextParams{
+		ChatID:             msg.Chat.ID,
+		ReceiverUserID:     msg.From.ID,
+		EphemeralMessageID: pendingID,
+		Text:               text,
+		ParseMode:          models.ParseModeHTML,
+		LinkPreviewOptions: &models.LinkPreviewOptions{IsDisabled: new(true)},
 	})
 	return err
 }

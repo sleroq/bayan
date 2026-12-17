@@ -249,58 +249,63 @@ func (b *bayanBot) replyMatch(ctx context.Context, api *bot.Bot, msg *models.Mes
 	return nil
 }
 
-func (b *bayanBot) comparePicture(ctx context.Context, api *bot.Bot, msg *models.Message, pic models.PhotoSize) error {
+func (b *bayanBot) comparePicture(ctx context.Context, api *bot.Bot, msg *models.Message, pic models.PhotoSize) ([]*storage.SimilarMessage, error) {
 	fingerprint, err := b.hashPicture(ctx, api, pic)
 	if err != nil {
-		return fmt.Errorf("failed to hash pictures: %w", err)
+		return nil, fmt.Errorf("failed to hash pictures: %w", err)
 	}
 
 	filter := pictureMatchFilter(fingerprint, msg.ReplyToMessage.ID, storage.AllSimilar)
 	similar, err := b.store.FindMsgPictureFilter(msg.Chat.ID, storage.AllSimilar, filter)
 	if err != nil {
-		return fmt.Errorf("failed to find similar messages: %w", err)
+		return nil, fmt.Errorf("failed to find similar messages: %w", err)
 	}
-	return b.replyComparison(ctx, api, msg, similar)
+	return similar, nil
 }
 
 func (b *bayanBot) compareCmd(ctx context.Context, api *bot.Bot, update *models.Update) {
-	if update.Message.ReplyToMessage == nil {
-		_, err := api.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:          update.Message.Chat.ID,
-			Text:            "Ответь на картинку/видео, которое хотите сравнить",
-			ReplyParameters: &models.ReplyParameters{MessageID: update.Message.ID},
-		})
-		if err != nil {
-			b.logger.Error("failed to send message", zap.Error(err))
-		}
+	msg := update.Message
+	if msg.ID == 0 && msg.EphemeralMessageID == 0 || msg.EphemeralMessageID != 0 && (msg.From == nil || msg.From.ID == 0) {
+		b.logger.Warn("missing comparison reply target")
 		return
 	}
+	if err := b.compare(ctx, api, msg); err != nil {
+		b.logger.Error("failed to compare", zap.Error(err))
+	}
+}
 
-	if len(update.Message.ReplyToMessage.Photo) > 0 {
-		err := b.comparePicture(ctx, api, update.Message, selectPhoto(update.Message.ReplyToMessage.Photo))
-		if err != nil {
-			b.logger.Error("failed to process pictures", zap.Error(err))
+func (b *bayanBot) compare(ctx context.Context, api *bot.Bot, msg *models.Message) error {
+	target := msg.ReplyToMessage
+	if target == nil || len(target.Photo) == 0 && target.Video == nil {
+		text := "Ответь на картинку/видео, которое хотите сравнить"
+		if target != nil && target.Story != nil {
+			text = "Дуров не дает мне работать со сторисами"
 		}
+		_, err := sendComparison(ctx, api, msg, text)
+		return err
 	}
 
-	if update.Message.ReplyToMessage.Video != nil {
-		err := b.compareVideo(ctx, api, update.Message)
-		if err != nil {
-			b.logger.Error("failed to process video", zap.Error(err))
-		}
+	pendingID, err := acknowledgeComparison(ctx, api, msg)
+	if err != nil {
+		return err
 	}
+	hits, err := b.compareMedia(ctx, api, msg)
+	if err != nil {
+		if pendingID != 0 {
+			if editErr := editComparison(ctx, api, msg, pendingID, "Не удалось сравнить"); editErr != nil {
+				b.logger.Error("failed to edit comparison", zap.Error(editErr))
+			}
+		}
+		return err
+	}
+	return b.replyComparison(ctx, api, msg, pendingID, hits)
+}
 
-	if update.Message.ReplyToMessage.Story != nil {
-		// TODO: Add story processing when telegram bot api will support it
-		_, err := api.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID:          update.Message.Chat.ID,
-			Text:            "Дуров не дает мне работать со сторисами",
-			ReplyParameters: &models.ReplyParameters{MessageID: update.Message.ID},
-		})
-		if err != nil {
-			b.logger.Error("failed to send message", zap.Error(err))
-		}
+func (b *bayanBot) compareMedia(ctx context.Context, api *bot.Bot, msg *models.Message) ([]*storage.SimilarMessage, error) {
+	if photos := msg.ReplyToMessage.Photo; len(photos) > 0 {
+		return b.comparePicture(ctx, api, msg, selectPhoto(photos))
 	}
+	return b.compareVideo(ctx, api, msg)
 }
 
 func hashPicFile(path string) (pHash, dHash *goimagehash.ImageHash, err error) {
@@ -570,18 +575,18 @@ func (b *bayanBot) processVideo(ctx context.Context, api *bot.Bot, message *mode
 	return nil
 }
 
-func (b *bayanBot) compareVideo(ctx context.Context, api *bot.Bot, message *models.Message) error {
+func (b *bayanBot) compareVideo(ctx context.Context, api *bot.Bot, message *models.Message) ([]*storage.SimilarMessage, error) {
 	video := message.ReplyToMessage.Video
 	if video.FileSize > 20*1024*1024 {
 		if video.Thumbnail == nil {
-			return nil
+			return nil, fmt.Errorf("video has no thumbnail")
 		}
 		return b.comparePicture(ctx, api, message, *video.Thumbnail)
 	}
 
 	framesPHashes, framesDHashes, err := b.hashVideo(ctx, api, video)
 	if err != nil {
-		return fmt.Errorf("failed to hash video: %w", err)
+		return nil, fmt.Errorf("failed to hash video: %w", err)
 	}
 
 	similar, err := b.store.FindMsgVideoFilter(
@@ -590,10 +595,10 @@ func (b *bayanBot) compareVideo(ctx context.Context, api *bot.Bot, message *mode
 		videoMatchFilter(framesPHashes, framesDHashes, message.ReplyToMessage.ID, storage.AllSimilar),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to find similar messages: %w", err)
+		return nil, fmt.Errorf("failed to find similar messages: %w", err)
 	}
 
-	return b.replyComparison(ctx, api, message, similar)
+	return similar, nil
 }
 
 func Run(ctx context.Context, token string, store *storage.Storage, logger *zap.Logger, config Config) error {
