@@ -770,9 +770,9 @@ func TestChatStatsRankings(t *testing.T) {
 		}
 	}
 
-	// User 7 has the highest rate but only four posts. At 20%, more posts win ties.
+	// User 7 has the highest rate but only 19 posts. At 5%, more posts win ties.
 	id := 9 // Same message ID as the duplicate in chat 2.
-	for _, extra := range []struct{ user, posts int }{{4, 4}, {5, 4}, {6, 5}, {7, 3}, {8, 8}, {9, 8}} {
+	for _, extra := range []struct{ user, posts int }{{4, 19}, {5, 19}, {6, 20}, {7, 18}, {8, 38}, {9, 38}} {
 		for range extra.posts {
 			savePost(1, extra.user, id)
 			id++
@@ -780,8 +780,8 @@ func TestChatStatsRankings(t *testing.T) {
 	}
 
 	want := ChatStats{
-		Pictures: 41, Duplicates: 8, Related: 1,
-		TopUsers: []UserStat{{9, 2, 10}, {4, 1, 5}, {5, 1, 5}, {8, 2, 11}},
+		Pictures: 161, Duplicates: 8, Related: 1,
+		TopUsers: []UserStat{{9, 2, 40}, {4, 1, 20}, {5, 1, 20}, {8, 2, 41}},
 		TopPosts: []MatchedPostStat{{10, 2}, {15, 1}, {14, 1}, {13, 1}, {12, 1}},
 	}
 	got, err := s.ChatStats(t.Context(), 1, time.Time{}, 4)

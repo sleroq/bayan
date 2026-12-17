@@ -20,21 +20,21 @@ func TestStatsCmd(t *testing.T) {
 	const chatID = -1000000000123
 	b := seedStats(t, chatID)
 
+	const user = `1. <a href="tg://user?id=7">Аня &amp; Ко</a> — `
 	for _, tc := range []struct {
-		cmd        string
-		chat       int64
-		period     string
-		duplicates int
-		ephemeral  bool
+		cmd       string
+		chat      int64
+		want      string
+		ephemeral bool
 	}{
-		{"/stats", chatID, "всё время", 3, false},
-		{"/stats month", chatID, "30 дней", 2, true},
-		{"/stats 30d", chatID, "30 дней", 2, false},
-		{"/stats week", chatID, "7 дней", 1, false},
-		{"/stats@bot", chatID, "всё время", 3, false},
-		{"/stats@bayan 7d", chatID, "7 дней", 1, false},
-		{"/stats all", chatID, "всё время", 3, false},
-		{"/stats", -123, "всё время", 0, false},
+		{"/stats", chatID, user + "13.6% (3/22)", false},
+		{"/stats month", chatID, user + "9.5% (2/21)", true},
+		{"/stats 30d", chatID, user + "9.5% (2/21)", false},
+		{"/stats week", chatID, user + "5% (1/20)", false},
+		{"/stats@bot", chatID, user + "13.6% (3/22)", false},
+		{"/stats@bayan 7d", chatID, user + "5% (1/20)", false},
+		{"/stats all", chatID, user + "13.6% (3/22)", false},
+		{"/stats", -123, "Для рейтинга нужно от 20 медиапостов и хотя бы один баян за период.", false},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			msg := &models.Message{
@@ -45,25 +45,11 @@ func TestStatsCmd(t *testing.T) {
 				msg.ID = 0
 				msg.EphemeralMessageID = 42
 			}
-			text := statsReply(t, b, msg)
-			want := fmt.Sprintf("За %s: баянов — %d", tc.period, tc.duplicates)
-			if !strings.Contains(text, want) {
-				t.Errorf("missing %q in %q", want, text)
-			}
-			if tc.duplicates == 0 {
-				if text != "За всё время: баянов — 0, похожих — 0\nВсего в индексе: картинок — 0, видео — 0" {
-					t.Errorf("unexpected empty stats: %s", text)
-				}
-				return
-			}
-			rate := map[int]string{1: "20% (1/5)", 2: "33.3% (2/6)", 3: "42.9% (3/7)"}
-			if !strings.HasPrefix(text, `1. <a href="tg://user?id=7">Аня &amp; Ко</a> — `+rate[tc.duplicates]+"\n") ||
-				!strings.Contains(text, `<a href="https://t.me/c/123/11">Пост №11</a>`) {
-				t.Errorf("unexpected ranking: %s", text)
+			if text := statsReply(t, b, msg); text != tc.want {
+				t.Errorf("got %q, want %q", text, tc.want)
 			}
 		})
 	}
-
 }
 
 func TestStatsRefreshesCachedName(t *testing.T) {
@@ -100,15 +86,20 @@ func seedStats(t *testing.T, chatID int64) *bayanBot {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	// Four original posts this week, plus one duplicate in each time window.
-	for i, days := range []int{2, 3, 4, 5, 1, 15, 60} {
+	// Nineteen originals this week, plus one duplicate in each time window.
+	duplicates := []int{1, 15, 60}
+	for i := range 19 + len(duplicates) {
+		days := 2
+		if i < len(duplicates) {
+			days = duplicates[i]
+		}
 		sent := time.Now().AddDate(0, 0, -days)
 		_, err := db.Exec(`insert into messages(id,userId,chatId,sentDate,isVideo,pHash,dHash)
 			values (?, 7, ?, ?, ?, x'', x'')`, 20+i, chatID, sent.Unix(), i%2)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i < 4 {
+		if i >= len(duplicates) {
 			continue
 		}
 		_, err = db.Exec(`insert into bayan_events(chatId,messageId,userId,matchedMessageId,distance,createdAt,kind)

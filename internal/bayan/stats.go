@@ -23,8 +23,7 @@ func (b *bayanBot) statsCmd(ctx context.Context, api *bot.Bot, update *models.Up
 }
 
 func (b *bayanBot) replyStats(ctx context.Context, api *bot.Bot, msg *models.Message) error {
-	since, period := statsPeriod(msg.Text)
-	stats, err := b.store.ChatStats(ctx, msg.Chat.ID, since, 10)
+	stats, err := b.store.ChatStats(ctx, msg.Chat.ID, statsSince(msg.Text), 10)
 	if err != nil {
 		return err
 	}
@@ -34,47 +33,33 @@ func (b *bayanBot) replyStats(ctx context.Context, api *bot.Bot, msg *models.Mes
 		ids[i] = user.UserID
 	}
 	names := b.senderNames(ctx, api, msg.Chat.ID, ids)
-	_, err = b.sendComparison(ctx, api, msg, formatStats(msg.Chat.ID, period, stats, names))
+	_, err = b.sendComparison(ctx, api, msg, formatStats(stats.TopUsers, names))
 	return err
 }
 
-func statsPeriod(text string) (time.Time, string) {
+func statsSince(text string) time.Time {
 	if fields := strings.Fields(text); len(fields) > 1 {
 		switch strings.ToLower(fields[1]) {
 		case "week", "7d":
-			return time.Now().Add(-7 * 24 * time.Hour), "За 7 дней"
+			return time.Now().Add(-7 * 24 * time.Hour)
 		case "month", "30d":
-			return time.Now().Add(-30 * 24 * time.Hour), "За 30 дней"
+			return time.Now().Add(-30 * 24 * time.Hour)
 		}
 	}
-	return time.Time{}, "За всё время"
+	return time.Time{}
 }
 
-func formatStats(chatID int64, period string, stats storage.ChatStats, names map[int]string) string {
-	var text strings.Builder
-	if len(stats.TopUsers) > 0 {
-		for i, user := range stats.TopUsers {
-			name := html.EscapeString(names[user.UserID])
-			percent := fmt.Sprintf("%.1f", 100*float64(user.Duplicates)/float64(user.Posts))
-			fmt.Fprintf(&text, "%d. <a href=\"tg://user?id=%d\">%s</a> — %s%% (%d/%d)\n",
-				i+1, user.UserID, name, strings.TrimSuffix(percent, ".0"), user.Duplicates, user.Posts)
-		}
-		text.WriteByte('\n')
-	} else if stats.Duplicates > 0 {
-		fmt.Fprintf(&text, "Для рейтинга нужно от %d медиапостов на участника за период.\n\n", storage.MinStatsPosts)
+func formatStats(users []storage.UserStat, names map[int]string) string {
+	if len(users) == 0 {
+		return fmt.Sprintf("Для рейтинга нужно от %d медиапостов и хотя бы один баян за период.", storage.MinStatsPosts)
 	}
 
-	fmt.Fprintf(&text, "%s: баянов — %d, похожих — %d\n", period, stats.Duplicates, stats.Related)
-	fmt.Fprintf(&text, "Всего в индексе: картинок — %d, видео — %d", stats.Pictures, stats.Videos)
-	if len(stats.TopPosts) > 0 {
-		text.WriteString("\nСамые повторяемые посты: ")
-		for i, post := range stats.TopPosts {
-			if i > 0 {
-				text.WriteString(", ")
-			}
-			msg := &storage.Message{ChatID: int(chatID), ID: post.MessageID}
-			fmt.Fprintf(&text, "%s — %d", messageLink(msg, fmt.Sprintf("Пост №%d", msg.ID)), post.Count)
-		}
+	rows := make([]string, len(users))
+	for i, user := range users {
+		name := html.EscapeString(names[user.UserID])
+		percent := fmt.Sprintf("%.1f", 100*float64(user.Duplicates)/float64(user.Posts))
+		rows[i] = fmt.Sprintf(`%d. <a href="tg://user?id=%d">%s</a> — %s%% (%d/%d)`,
+			i+1, user.UserID, name, strings.TrimSuffix(percent, ".0"), user.Duplicates, user.Posts)
 	}
-	return text.String()
+	return strings.Join(rows, "\n")
 }

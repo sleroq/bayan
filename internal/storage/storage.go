@@ -1081,7 +1081,7 @@ func (s *Storage) DBStats(ctx context.Context) (DBStats, error) {
 	return stats, nil
 }
 
-const MinStatsPosts = 5
+const MinStatsPosts = 20
 
 type UserStat struct {
 	UserID, Duplicates, Posts int
