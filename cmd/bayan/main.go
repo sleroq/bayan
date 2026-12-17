@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -21,6 +22,9 @@ type environment struct {
 	KekReplyChance float64 `env:"KEK_REPLY_CHANCE,default=0.3"`
 	ShowSimilarity bool    `env:"SHOW_SIMILARITY,default=false"`
 	DBPath         string  `env:"DB_PATH,default=bayan.db"`
+	StatsAddr      string  `env:"BAYAN_STATS_ADDR"`
+	StatsKey       string  `env:"BAYAN_STATS_KEY"`
+	StatsChatID    string  `env:"BAYAN_STATS_CHAT_ID"`
 	MetricsAddr    string  `env:"METRICS_ADDR"`
 	OTLPEndpoint   string  `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	ServiceName    string  `env:"OTEL_SERVICE_NAME,default=bayan"`
@@ -71,6 +75,11 @@ func run(logger *zap.Logger) error {
 		}
 	}()
 
+	waitStats, err := config.startStats(ctx, cancel, store)
+	if err != nil {
+		return err
+	}
+
 	var wg sync.WaitGroup
 	if config.MetricsAddr != "" {
 		wg.Go(func() { updateDBMetrics(ctx, store, tel, logger) })
@@ -83,7 +92,7 @@ func run(logger *zap.Logger) error {
 	err = bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
 	cancel()
 	wg.Wait()
-	return err
+	return errors.Join(err, waitStats())
 }
 
 func updateDBMetrics(ctx context.Context, store *storage.Storage, tel *telemetry.Telemetry, logger *zap.Logger) {
