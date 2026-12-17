@@ -201,6 +201,15 @@ func (b *bayanBot) senderNames(ctx context.Context, api *bot.Bot, chatID int64, 
 	return names
 }
 
+func (b *bayanBot) rememberSender(next bot.HandlerFunc) bot.HandlerFunc {
+	return func(ctx context.Context, api *bot.Bot, update *models.Update) {
+		if msg := update.Message; msg != nil && msg.From != nil && msg.SenderChat == nil {
+			b.senders.put(senderKey{msg.Chat.ID, int(msg.From.ID)}, senderName(msg.From))
+		}
+		next(ctx, api, update)
+	}
+}
+
 func lookupSender(ctx context.Context, api *bot.Bot, chatID int64, id int) string {
 	member, err := api.GetChatMember(ctx, &bot.GetChatMemberParams{ChatID: chatID, UserID: int64(id)})
 	if err != nil || member == nil {
@@ -211,6 +220,10 @@ func lookupSender(ctx context.Context, api *bot.Bot, chatID int64, id int) strin
 	if user == nil {
 		return ""
 	}
+	return senderName(user)
+}
+
+func senderName(user *models.User) string {
 	name := strings.Join(strings.Fields(user.FirstName+" "+user.LastName), " ")
 	// Ten rows still fit Telegram's 4096-character limit even with all emoji.
 	return fmt.Sprintf("%.128s", strings.ReplaceAll(name, "@", "＠"))

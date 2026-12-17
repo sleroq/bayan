@@ -203,10 +203,12 @@ func initSchema(db *sql.DB) error {
 	if err := ensurePictureColumns(db); err != nil {
 		return fmt.Errorf("migrating message pictures: %w", err)
 	}
-	_, err = db.Exec(`create index if not exists idx_messages_chat_video_id
-		on messages (chatId, isVideo, id desc, pHashInt, dHashInt)`)
+	_, err = db.Exec(`
+		create index if not exists idx_messages_chat_video_id on messages (chatId, isVideo, id desc, pHashInt, dHashInt);
+		create index if not exists idx_messages_chat_sent on messages (chatId, sentDate, userId, id);
+	`)
 	if err != nil {
-		return fmt.Errorf("creating message search index: %w", err)
+		return fmt.Errorf("creating message indexes: %w", err)
 	}
 	if err := ensureEventKind(db); err != nil {
 		return fmt.Errorf("migrating bayan events: %w", err)
@@ -1079,8 +1081,10 @@ func (s *Storage) DBStats(ctx context.Context) (DBStats, error) {
 	return stats, nil
 }
 
+const MinStatsPosts = 5
+
 type UserStat struct {
-	UserID, Duplicates, Related int
+	UserID, Duplicates, Posts int
 }
 
 type MatchedPostStat struct {
@@ -1123,15 +1127,23 @@ func (s *Storage) ChatStats(ctx context.Context, chatID int64, since time.Time, 
 		return ChatStats{}, fmt.Errorf("counting chat events: %w", err)
 	}
 
-	users, err := tx.QueryContext(ctx, `select userId, `+counts+events+`
-		group by userId order by duplicates desc, related desc, userId asc limit ?`, append(args, max(topLimit, 0))...)
+	users, err := tx.QueryContext(ctx, `with duplicates as (
+		select messageId`+events+` and kind = 'duplicate'
+	)
+	select m.userId, count(d.messageId) as bayans, count(*) as posts
+	from messages m left join duplicates d on d.messageId = m.id
+	where m.chatId = ? and m.sentDate >= ? and m.userId > 0
+	group by m.userId
+	having posts >= ? and bayans > 0
+	order by 1.0 * bayans / posts desc, posts desc, m.userId
+	limit ?`, append(args, chatID, since.Unix(), MinStatsPosts, max(topLimit, 0))...)
 	if err != nil {
 		return ChatStats{}, fmt.Errorf("querying top users: %w", err)
 	}
 	defer func() { _ = users.Close() }()
 	for users.Next() {
 		var user UserStat
-		if err := users.Scan(&user.UserID, &user.Duplicates, &user.Related); err != nil {
+		if err := users.Scan(&user.UserID, &user.Duplicates, &user.Posts); err != nil {
 			return ChatStats{}, err
 		}
 		stats.TopUsers = append(stats.TopUsers, user)

@@ -744,6 +744,16 @@ func TestDBStats(t *testing.T) {
 
 func TestChatStatsRankings(t *testing.T) {
 	s := testStorage(t)
+	savePost := func(chat, user, id int) {
+		t.Helper()
+		msg := testMessage(id)
+		msg.Chat.ID = int64(chat)
+		msg.From.ID = int64(user)
+		if err := s.SaveMessagePicture(msg, picture(0, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for i, event := range []struct {
 		chat, user int
 		post       any
@@ -754,13 +764,24 @@ func TestChatStatsRankings(t *testing.T) {
 		{1, 7, 13, match.Duplicate}, {1, 6, 14, match.Duplicate}, {1, 5, 15, match.Duplicate},
 		{1, 4, nil, match.Duplicate}, {2, 4, 11, match.Duplicate},
 	} {
+		savePost(event.chat, event.user, i)
 		if _, err := s.db.Exec(insertEvent, event.chat, i, event.user, event.post, 1, time.Now(), event.kind); err != nil {
 			t.Fatal(err)
 		}
 	}
+
+	// User 7 has the highest rate but only four posts. At 20%, more posts win ties.
+	id := 9 // Same message ID as the duplicate in chat 2.
+	for _, extra := range []struct{ user, posts int }{{4, 4}, {5, 4}, {6, 5}, {7, 3}, {8, 8}, {9, 8}} {
+		for range extra.posts {
+			savePost(1, extra.user, id)
+			id++
+		}
+	}
+
 	want := ChatStats{
-		Duplicates: 8, Related: 1,
-		TopUsers: []UserStat{{8, 2, 1}, {9, 2, 0}, {4, 1, 0}, {5, 1, 0}},
+		Pictures: 41, Duplicates: 8, Related: 1,
+		TopUsers: []UserStat{{9, 2, 10}, {4, 1, 5}, {5, 1, 5}, {8, 2, 11}},
 		TopPosts: []MatchedPostStat{{10, 2}, {15, 1}, {14, 1}, {13, 1}, {12, 1}},
 	}
 	got, err := s.ChatStats(t.Context(), 1, time.Time{}, 4)
@@ -809,9 +830,6 @@ func TestChatStatsEventTimes(t *testing.T) {
 		{live.Add(time.Nanosecond), 0, 0, nil},
 	} {
 		want := ChatStats{Pictures: 3, Videos: 1, Duplicates: tc.duplicates, Related: tc.related, TopPosts: tc.posts}
-		if tc.related > 0 {
-			want.TopUsers = []UserStat{{2, tc.duplicates, tc.related}}
-		}
 		got, err := s.ChatStats(t.Context(), 1, tc.since, 2)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("since %v: got %+v, %v; want %+v", tc.since, got, err, want)

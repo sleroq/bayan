@@ -90,7 +90,7 @@ func (b *bayanBot) startCmd(ctx context.Context, api *bot.Bot, update *models.Up
 
 /compare — ответь на пост, чтобы найти похожие.
 /blame — то же самое с ответом в чате.
-/stats — статистика за 30 дней. Добавь week или all для недели или всей истории.`
+/stats — статистика за всё время. Добавь week или month для недели или месяца.`
 	b.handleUpdate(ctx, "start", func(ctx context.Context) error {
 		_, err := b.sendComparison(ctx, api, update.Message, help)
 		return err
@@ -667,6 +667,7 @@ func commandHandler(command string, handler bot.HandlerFunc) bot.Option {
 func Run(ctx context.Context, token string, store *storage.Storage, logger *zap.Logger, config Config) error {
 	bayanBot := newBayanBot(token, store, logger, config)
 	opts := []bot.Option{
+		bot.WithMiddlewares(bayanBot.rememberSender),
 		bot.WithDefaultHandler(bayanBot.processMessage),
 		commandHandler("start", bayanBot.startCmd),
 		commandHandler("compare", bayanBot.compareCmd),

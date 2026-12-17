@@ -42,31 +42,38 @@ func statsPeriod(text string) (time.Time, string) {
 	if fields := strings.Fields(text); len(fields) > 1 {
 		switch strings.ToLower(fields[1]) {
 		case "week", "7d":
-			return time.Now().Add(-7 * 24 * time.Hour), "за 7 дней"
-		case "all":
-			return time.Time{}, "за всё время"
+			return time.Now().Add(-7 * 24 * time.Hour), "За 7 дней"
+		case "month", "30d":
+			return time.Now().Add(-30 * 24 * time.Hour), "За 30 дней"
 		}
 	}
-	return time.Now().Add(-30 * 24 * time.Hour), "за 30 дней"
+	return time.Time{}, "За всё время"
 }
 
 func formatStats(chatID int64, period string, stats storage.ChatStats, names map[int]string) string {
 	var text strings.Builder
-	fmt.Fprintf(&text, "<b>Статистика %s</b>\n", period)
-	fmt.Fprintf(&text, "Всего в индексе: картинок — %d, видео — %d\n", stats.Pictures, stats.Videos)
-	fmt.Fprintf(&text, "За период: баянов — %d, похожих — %d", stats.Duplicates, stats.Related)
 	if len(stats.TopUsers) > 0 {
-		text.WriteString("\n\n<b>Кто чаще повторялся</b>")
 		for i, user := range stats.TopUsers {
 			name := html.EscapeString(names[user.UserID])
-			fmt.Fprintf(&text, "\n%d. %s — баянов: %d, похожих: %d", i+1, name, user.Duplicates, user.Related)
+			percent := fmt.Sprintf("%.1f", 100*float64(user.Duplicates)/float64(user.Posts))
+			fmt.Fprintf(&text, "%d. <a href=\"tg://user?id=%d\">%s</a> — %s%% (%d/%d)\n",
+				i+1, user.UserID, name, strings.TrimSuffix(percent, ".0"), user.Duplicates, user.Posts)
 		}
+		text.WriteByte('\n')
+	} else if stats.Duplicates > 0 {
+		fmt.Fprintf(&text, "Для рейтинга нужно от %d медиапостов на участника за период.\n\n", storage.MinStatsPosts)
 	}
+
+	fmt.Fprintf(&text, "%s: баянов — %d, похожих — %d\n", period, stats.Duplicates, stats.Related)
+	fmt.Fprintf(&text, "Всего в индексе: картинок — %d, видео — %d", stats.Pictures, stats.Videos)
 	if len(stats.TopPosts) > 0 {
-		text.WriteString("\n\n<b>Самые повторяемые посты</b>")
+		text.WriteString("\nСамые повторяемые посты: ")
 		for i, post := range stats.TopPosts {
+			if i > 0 {
+				text.WriteString(", ")
+			}
 			msg := &storage.Message{ChatID: int(chatID), ID: post.MessageID}
-			fmt.Fprintf(&text, "\n%d. %s — %d", i+1, messageLink(msg, fmt.Sprintf("Пост №%d", msg.ID)), post.Count)
+			fmt.Fprintf(&text, "%s — %d", messageLink(msg, fmt.Sprintf("Пост №%d", msg.ID)), post.Count)
 		}
 	}
 	return text.String()
