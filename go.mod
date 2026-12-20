@@ -7,7 +7,7 @@ require (
 	github.com/corona10/goimagehash v1.1.0
 	github.com/go-telegram/bot v1.32.0
 	github.com/gotd/td v0.180.0
-	github.com/mattn/go-sqlite3 v1.14.49
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.48.0
