@@ -304,7 +304,7 @@ func TestLegacyPictureMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := ensurePictureColumns(s.db); err != nil {
+		if err := ensureMessageColumns(s.db); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -332,7 +332,7 @@ func TestLegacyPictureMigrationCommitsBeforeInvalidBatch(t *testing.T) {
 	pic.DHash = pic.PHash
 	insertLegacyPicture(t, s, backfillBatchSize+1, pic)
 
-	if err := ensurePictureColumns(s.db); err == nil {
+	if err := ensureMessageColumns(s.db); err == nil {
 		t.Fatal("expected migration to reject PHash in dHash")
 	}
 	var migrated int
@@ -565,6 +565,28 @@ func TestFindMsgVideoFilterBestAutomatic(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkNewestBest(t, got)
+}
+
+func TestDeletedVideoMatches(t *testing.T) {
+	s := testStorage(t)
+	pic := picture(0, 0)
+	p, d := videoFrames(pic.PHash), videoFrames(pic.DHash)
+	for _, id := range []int{1, 2, 4} {
+		if err := s.SaveMessageVideo(testMessage(id), p, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkDeleted(t.Context(), 1, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := s.FindSimilarVideos(t.Context(), 1, p, d, 3, AllAutomatic)
+	if err != nil || len(hits) != 1 || hits[0].Msg.ID != 1 {
+		t.Fatalf("automatic: hits=%v err=%v", hits, err)
+	}
+	hits, _, err = s.FindSimilarVideos(t.Context(), 1, p, d, 3, AllSimilar)
+	if err != nil || len(hits) != 3 || hits[1].Msg.ID != 2 {
+		t.Fatalf("comparison: hits=%v err=%v", hits, err)
+	}
 }
 
 func TestFindSimilarVideos(t *testing.T) {

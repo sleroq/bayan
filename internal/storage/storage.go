@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/corona10/goimagehash"
@@ -200,8 +199,8 @@ func initSchema(db *sql.DB) error {
 		return fmt.Errorf("creating bayan_events chat createdAt index: %w", err)
 	}
 
-	if err := ensurePictureColumns(db); err != nil {
-		return fmt.Errorf("migrating message pictures: %w", err)
+	if err := ensureMessageColumns(db); err != nil {
+		return fmt.Errorf("migrating message columns: %w", err)
 	}
 	_, err = db.Exec(`
 		create index if not exists idx_messages_chat_video_id on messages (chatId, isVideo, id desc, pHashInt, dHashInt);
@@ -216,7 +215,7 @@ func initSchema(db *sql.DB) error {
 	return nil
 }
 
-func ensurePictureColumns(db *sql.DB) error {
+func ensureMessageColumns(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -225,6 +224,7 @@ func ensurePictureColumns(db *sql.DB) error {
 
 	for _, col := range []struct{ name, kind string }{
 		{"pHashInt", "integer"}, {"dHashInt", "integer"}, {"detail", "blob"},
+		{"deleted", "integer not null default 0"},
 	} {
 		var found bool
 		err := tx.QueryRow("select exists(select 1 from pragma_table_info('messages') where name=?)", col.name).Scan(&found)
@@ -632,11 +632,12 @@ type SearchMode int
 
 const (
 	BestAutomatic SearchMode = iota
+	AllAutomatic             // Keep ranked alternatives for albums and existence checks.
 	AllSimilar
 )
 
 func (mode SearchMode) skip(id, currentID int) bool {
-	return id == currentID || (mode == BestAutomatic && id > currentID)
+	return id == currentID || (mode != AllSimilar && id > currentID)
 }
 
 type ScanStats struct {
@@ -664,7 +665,7 @@ func (mode SearchMode) pictureCandidate(queryP, queryD uint64, p, d sql.NullInt6
 		return false
 	}
 	// For /compare, keypoints can confirm a match even at high perceptual distances.
-	return mode != BestAutomatic || bits.OnesCount64(queryP^uint64(p.Int64)) < 10
+	return mode == AllSimilar || bits.OnesCount64(queryP^uint64(p.Int64)) < 10
 }
 
 const selectPictureHashes = `select id, pHashInt, dHashInt from messages
@@ -741,13 +742,8 @@ func (s *Storage) FindSimilarPictures(ctx context.Context, chatID int64, pic mat
 
 func (s *Storage) matchPictureBatch(ctx context.Context, chatID int64, ids []int, mode SearchMode,
 	filter func(*MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
-	args := make([]any, len(ids)+1)
-	args[0] = chatID
-	for i, id := range ids {
-		args[i+1] = id
-	}
-	params := strings.Repeat("?,", len(ids)-1) + "?"
-	rows, err := s.db.QueryContext(ctx, selectStoredMessages+`where chatId = ? and isVideo = 0
+	params, args := messageIDs(ids, chatID, mode == AllSimilar)
+	rows, err := s.db.QueryContext(ctx, selectStoredMessages+`where chatId = ? and isVideo = 0 and (? or deleted = 0)
 		and id in (`+params+`) order by id desc`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying picture candidates: %w", err)
@@ -761,10 +757,9 @@ func exactDuplicate(hit match.Result) bool {
 
 func (s *Storage) FindMsgPictureFilter(chatID int64, mode SearchMode, filter func(msg *MessagePicture) (match.Result, error)) ([]*SimilarMessage, error) {
 	rows, err := s.db.Query(selectStoredMessages+`
-		where chatId = :chatId
-		and isVideo = 0
+		where chatId = ? and isVideo = 0 and (? or deleted = 0)
 		order by id desc;
-	`, sql.Named("chatId", chatID))
+	`, chatID, mode == AllSimilar)
 	if err != nil {
 		return nil, fmt.Errorf("querying messages: %w", err)
 	}
@@ -964,7 +959,7 @@ func (s *Storage) FindSimilarVideos(ctx context.Context, chatID int64, pHashes, 
 		if err != nil {
 			return match.Result{}, err
 		}
-		if auto := match.Video(pDist); mode == BestAutomatic || auto.Kind != "" {
+		if auto := match.Video(pDist); mode != AllSimilar || auto.Kind != "" {
 			return auto, nil
 		}
 		d, err := LoadVideoHashes(bytes.NewReader(dHash))
@@ -1001,7 +996,8 @@ func (s *Storage) findVideos(ctx context.Context, chatID int64, mode SearchMode,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(query+` from messages where chatId = ? and isVideo = 1 order by id desc`, chatID)
+	query += ` from messages where chatId = ? and isVideo = 1 and (? or deleted = 0) order by id desc`
+	rows, err := s.db.Query(query, chatID, mode == AllSimilar)
 	if err != nil {
 		return nil, fmt.Errorf("querying messages: %w", err)
 	}

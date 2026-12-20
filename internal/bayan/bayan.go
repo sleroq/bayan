@@ -43,6 +43,7 @@ type bayanBot struct {
 	ocr            match.TextExtractor
 	ocrSlots       chan struct{}
 	store          *storage.Storage
+	checkDeleted   func(context.Context, int64, []int) ([]int, error)
 	tel            *telemetry.Telemetry
 	httpClient     *http.Client
 	senders        senderCache
@@ -61,6 +62,7 @@ type Config struct {
 	KekReplyChance float64
 	ShowSimilarity bool
 	Telemetry      *telemetry.Telemetry
+	CheckDeleted   func(context.Context, int64, []int) ([]int, error)
 }
 
 func newBayanBot(token string, store *storage.Storage, logger *zap.Logger, cfg Config) *bayanBot {
@@ -73,6 +75,7 @@ func newBayanBot(token string, store *storage.Storage, logger *zap.Logger, cfg C
 		httpClient:     &http.Client{Timeout: 60 * time.Second},
 		logger:         logger,
 		store:          store,
+		checkDeleted:   cfg.CheckDeleted,
 		kekReplyChance: cfg.KekReplyChance,
 		showSimilarity: cfg.ShowSimilarity,
 	}
@@ -289,10 +292,12 @@ func (b *bayanBot) fingerprintPicture(ctx context.Context, img image.Image) (mat
 
 func (b *bayanBot) processMedia(ctx context.Context, api *bot.Bot, msg *models.Message, kind string) error {
 	mode := storage.BestAutomatic
+	if b.checkDeleted != nil || msg.MediaGroupID != "" {
+		// A deleted post or album sibling may hide an older match.
+		mode = storage.AllAutomatic
+	}
 	var savedHit *storage.SimilarMessage
 	if msg.MediaGroupID != "" {
-		// The best hit may be a sibling hiding an older, genuine match.
-		mode = storage.AllSimilar
 		finish := b.beginAlbumItem(ctx, api, msg)
 		defer func() { finish(savedHit) }()
 	}
@@ -300,12 +305,9 @@ func (b *bayanBot) processMedia(ctx context.Context, api *bot.Bot, msg *models.M
 	if err != nil || len(hits) == 0 {
 		return err
 	}
-	hit := hits[0]
-	if msg.MediaGroupID != "" {
-		hit = b.albumMatch(msg, hits)
-		if hit == nil {
-			return nil
-		}
+	hit, err := b.liveMatch(ctx, msg, hits)
+	if err != nil || hit == nil {
+		return err
 	}
 	b.tel.IncDetection(kind, string(hit.Kind))
 	trace.SpanFromContext(ctx).SetAttributes(

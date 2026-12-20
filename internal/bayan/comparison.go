@@ -12,6 +12,7 @@ import (
 	"github.com/go-telegram/bot/models"
 	"github.com/sleroq/bayan/internal/match"
 	"github.com/sleroq/bayan/internal/storage"
+	"go.uber.org/zap"
 )
 
 func (b *bayanBot) comparisonText(ctx context.Context, api *bot.Bot, chatID int64, hits []*storage.SimilarMessage, offset int) string {
@@ -33,24 +34,37 @@ func (b *bayanBot) comparisonText(ctx context.Context, api *bot.Bot, chatID int6
 		ids[i] = hit.Msg.UserID
 	}
 	names := b.senderNames(ctx, api, chatID, ids)
-	for _, hit := range hits {
-		m := hit.Msg
-		name := names[m.UserID]
-
-		fmt.Fprintf(&text, "%s · %s", messageLink(m, m.SentDate.Format("02.01.2006")), html.EscapeString(name))
-		switch hit.Kind {
-		case match.Similar:
-			text.WriteString(" — Визуально похоже")
-		case match.Related:
-			text.WriteString(" — Тот же шаблон")
-		}
-		if b.showSimilarity {
-			fmt.Fprintf(&text, " (расстояние: %d)", hit.Distance)
-		}
-		text.WriteByte('\n')
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	deleted, err := b.deletedIDs(lookupCtx, chatID, hits)
+	if err != nil {
+		b.logger.Warn("checking comparison sources", zap.Error(err))
 	}
-
+	for _, hit := range hits {
+		b.writeComparison(&text, hit, names[hit.Msg.UserID], deleted[hit.Msg.ID])
+	}
 	return strings.TrimSuffix(text.String(), "\n")
+}
+
+func (b *bayanBot) writeComparison(text *strings.Builder, hit *storage.SimilarMessage, name string, deleted bool) {
+	m := hit.Msg
+	date := m.SentDate.Format("02.01.2006")
+	if deleted {
+		date += " (deleted)"
+	} else {
+		date = messageLink(m, date)
+	}
+	fmt.Fprintf(text, "%s · %s", date, html.EscapeString(name))
+	switch hit.Kind {
+	case match.Similar:
+		text.WriteString(" — Визуально похоже")
+	case match.Related:
+		text.WriteString(" — Тот же шаблон")
+	}
+	if b.showSimilarity {
+		fmt.Fprintf(text, " (расстояние: %d)", hit.Distance)
+	}
+	text.WriteByte('\n')
 }
 
 // Telegram allows only 15 seconds to reply to an ephemeral command.

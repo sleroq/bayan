@@ -12,22 +12,25 @@ import (
 
 	"github.com/Netflix/go-env"
 	"github.com/sleroq/bayan/internal/bayan"
+	"github.com/sleroq/bayan/internal/mtproto"
 	"github.com/sleroq/bayan/internal/storage"
 	"github.com/sleroq/bayan/internal/telemetry"
 	"go.uber.org/zap"
 )
 
 type environment struct {
-	TelegramToken  string  `env:"BOT_TOKEN,required"`
-	KekReplyChance float64 `env:"KEK_REPLY_CHANCE,default=0.3"`
-	ShowSimilarity bool    `env:"SHOW_SIMILARITY,default=false"`
-	DBPath         string  `env:"DB_PATH,default=bayan.db"`
-	StatsAddr      string  `env:"BAYAN_STATS_ADDR"`
-	StatsKey       string  `env:"BAYAN_STATS_KEY"`
-	StatsChatID    string  `env:"BAYAN_STATS_CHAT_ID"`
-	MetricsAddr    string  `env:"METRICS_ADDR"`
-	OTLPEndpoint   string  `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
-	ServiceName    string  `env:"OTEL_SERVICE_NAME,default=bayan"`
+	TelegramToken   string  `env:"BOT_TOKEN,required"`
+	TelegramAPIID   int     `env:"TELEGRAM_API_ID"`
+	TelegramAPIHash string  `env:"TELEGRAM_API_HASH"`
+	KekReplyChance  float64 `env:"KEK_REPLY_CHANCE,default=0.3"`
+	ShowSimilarity  bool    `env:"SHOW_SIMILARITY,default=false"`
+	DBPath          string  `env:"DB_PATH,default=bayan.db"`
+	StatsAddr       string  `env:"BAYAN_STATS_ADDR"`
+	StatsKey        string  `env:"BAYAN_STATS_KEY"`
+	StatsChatID     string  `env:"BAYAN_STATS_CHAT_ID"`
+	MetricsAddr     string  `env:"METRICS_ADDR"`
+	OTLPEndpoint    string  `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
+	ServiceName     string  `env:"OTEL_SERVICE_NAME,default=bayan"`
 }
 
 func main() {
@@ -84,15 +87,30 @@ func run(logger *zap.Logger) error {
 	if config.MetricsAddr != "" {
 		wg.Go(func() { updateDBMetrics(ctx, store, tel, logger) })
 	}
+	err = config.runBot(ctx, store, logger, tel)
+	cancel()
+	wg.Wait()
+	return errors.Join(err, waitStats())
+}
+
+func (config environment) runBot(ctx context.Context, store *storage.Storage, logger *zap.Logger, tel *telemetry.Telemetry) error {
 	botConfig := bayan.Config{
 		KekReplyChance: config.KekReplyChance,
 		ShowSimilarity: config.ShowSimilarity,
 		Telemetry:      tel,
 	}
-	err = bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
-	cancel()
-	wg.Wait()
-	return errors.Join(err, waitStats())
+	if config.TelegramAPIID == 0 && config.TelegramAPIHash == "" {
+		return bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
+	}
+	client := mtproto.Config{
+		APIID:       config.TelegramAPIID,
+		APIHash:     config.TelegramAPIHash,
+		SessionPath: config.DBPath + ".session",
+	}
+	return client.Run(ctx, config.TelegramToken, store, logger, func(ctx context.Context, api *mtproto.Client) error {
+		botConfig.CheckDeleted = api.CheckDeleted
+		return bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
+	})
 }
 
 func updateDBMetrics(ctx context.Context, store *storage.Storage, tel *telemetry.Telemetry, logger *zap.Logger) {

@@ -1,4 +1,5 @@
 /scripts/env.*sh
 /dist/
 /bayan.db
+*.session
 /vendor/

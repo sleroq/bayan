@@ -20,7 +20,7 @@
           pname = "bayan";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-3RLr3mH9cc/nfgefoBhhk8EzvUq2GpqeWiSLRuWtsos=";
+          vendorHash = "sha256-WaR++AcoMl8F43aIBNmkEjrbUBbyxFqrE+7TDBrGzM4=";
           subPackages = [ "cmd/bayan" ];
           ldflags = [
             "-s"

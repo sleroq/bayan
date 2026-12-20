@@ -84,7 +84,7 @@ func TestReplyComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b := bayanBot{showSimilarity: true}
+	b := bayanBot{showSimilarity: true, store: testStore(t), logger: zap.NewNop()}
 	if err := b.replyResults(t.Context(), api, msg, replyID{}, results{hits: hits}); err != nil {
 		t.Fatal(err)
 	}

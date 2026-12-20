@@ -93,7 +93,7 @@ func pageAPI(t *testing.T, b *bayanBot) (*bot.Bot, <-chan pageResponse) {
 
 func TestPageButtons(t *testing.T) {
 	const chatID = -1000000000123
-	b := bayanBot{logger: zap.NewNop()}
+	b := bayanBot{logger: zap.NewNop(), store: testStore(t)}
 	var hits []*storage.SimilarMessage
 	stats := storage.ChatStats{Pictures: 420, TopPosts: []storage.MatchedPostStat{{MessageID: 8, Count: 3}}}
 	for i := 1; i <= 21; i++ {
