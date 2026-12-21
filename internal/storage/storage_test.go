@@ -743,7 +743,7 @@ func TestDBStats(t *testing.T) {
 	for i, kind := range []match.Kind{match.Duplicate, match.Duplicate, match.Related} {
 		msg := testMessage(i + 2)
 		msg.Chat.ID = int64(i + 1)
-		if err := s.SaveBayanEvent(msg, &SimilarMessage{Msg: &Message{ID: 1}, Result: match.Result{Kind: kind}}); err != nil {
+		if err := s.SaveBayanEvent(msg, &SimilarMessage{Msg: &Message{ID: 1}, Kind: kind}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -826,7 +826,7 @@ func seedChatEvents(t *testing.T, s *Storage) time.Time {
 	if n, err := s.BackfillBayanEvents(); err != nil || n != 2 {
 		t.Fatalf("backfill: %d, %v", n, err)
 	}
-	hit := &SimilarMessage{Msg: &Message{ID: 1}, Result: match.Result{Kind: match.Related}}
+	hit := &SimilarMessage{Msg: &Message{ID: 1}, Kind: match.Related}
 	if err := s.SaveBayanEvent(testMessage(5), hit); err != nil {
 		t.Fatal(err)
 	}

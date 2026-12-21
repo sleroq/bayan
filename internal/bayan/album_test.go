@@ -19,12 +19,14 @@ import (
 func TestAlbumReplies(t *testing.T) {
 	const chatID = -1000000000123
 	duplicate := &storage.SimilarMessage{
-		Msg:    &storage.Message{ChatID: chatID, ID: 7},
-		Result: match.Result{Kind: match.Duplicate, Distance: 2},
+		Msg:      &storage.Message{ChatID: chatID, ID: 7},
+		Kind:     match.Duplicate,
+		Distance: 2,
 	}
 	related := &storage.SimilarMessage{
-		Msg:    &storage.Message{ChatID: chatID, ID: 8},
-		Result: match.Result{Kind: match.Related, Distance: 4},
+		Msg:      &storage.Message{ChatID: chatID, ID: 8},
+		Kind:     match.Related,
+		Distance: 4,
 	}
 
 	for _, tc := range []struct {
@@ -131,7 +133,7 @@ func TestAlbumDelayedSibling(t *testing.T) {
 		msg := &models.Message{ID: 1, Chat: models.Chat{ID: -123}, MediaGroupID: "a"}
 		b.beginAlbumItem(t.Context(), api, msg)(nil)
 		b.albumWG.Wait()
-		first := &storage.SimilarMessage{Msg: &storage.Message{ID: 1}, Result: match.Result{Kind: match.Duplicate}}
+		first := &storage.SimilarMessage{Msg: &storage.Message{ID: 1}, Kind: match.Duplicate}
 		matchFirst := func(id int) *storage.SimilarMessage {
 			msg.ID = id
 			finish := b.beginAlbumItem(t.Context(), api, msg)

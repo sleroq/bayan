@@ -15,12 +15,11 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        go = pkgs.go_1_26;
-        bayan = pkgs.buildGoModule {
+        bayan = pkgs.buildGo127Module {
           pname = "bayan";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-WaR++AcoMl8F43aIBNmkEjrbUBbyxFqrE+7TDBrGzM4=";
+          vendorHash = "sha256-2Cd3s9ZjdY+Yo73B5WGcKycLqnDJiZDgaPFJ/dh0DVE=";
           subPackages = [ "cmd/bayan" ];
           ldflags = [
             "-s"
@@ -61,7 +60,7 @@
         };
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
-            go
+            go_1_27
             gopls
             go-tools
             ffmpeg
@@ -89,7 +88,7 @@
           '';
           CGO_ENABLED = "1";
         };
-        formatter = pkgs.nixpkgs-fmt;
+        formatter = pkgs.nixfmt;
       }
     );
 }

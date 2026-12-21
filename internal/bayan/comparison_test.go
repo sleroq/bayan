@@ -70,8 +70,9 @@ func TestReplyComparison(t *testing.T) {
 	kinds := []match.Kind{match.Similar, match.Duplicate, match.Related}
 	for i := range 11 {
 		hits = append(hits, &storage.SimilarMessage{
-			Msg:    &storage.Message{ID: 100 - i, ChatID: chatID, UserID: 7 + i%2, SentDate: time.Date(2024, 3, i+1, 0, 0, 0, 0, time.UTC)},
-			Result: match.Result{Kind: kinds[i%3], Distance: i},
+			Msg:      &storage.Message{ID: 100 - i, ChatID: chatID, UserID: 7 + i%2, SentDate: time.Date(2024, 3, i+1, 0, 0, 0, 0, time.UTC)},
+			Kind:     kinds[i%3],
+			Distance: i,
 		})
 	}
 	hits[10].Msg.UserID = 9

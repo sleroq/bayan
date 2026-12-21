@@ -64,8 +64,8 @@ func TestExtractVideoFrames(t *testing.T) {
 	t.Run("failure includes stderr", func(t *testing.T) {
 		dir := t.TempDir()
 		_, err := extractVideoFrames(t.Context(), filepath.Join(dir, "missing.mp4"), dir)
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
 			t.Fatalf("expected wrapped FFmpeg exit error, got %v", err)
 		}
 		stderr := strings.TrimSpace(string(exit.Stderr))

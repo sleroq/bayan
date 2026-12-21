@@ -9,7 +9,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -168,7 +168,7 @@ func (b *bayanBot) processTextReply(ctx context.Context, api *bot.Bot, message *
 		defer done()
 		_, err := api.SendMessage(ctx, &bot.SendMessageParams{
 			ChatID:          message.Chat.ID,
-			Text:            phrases[rand.Intn(len(phrases))],
+			Text:            phrases[rand.IntN(len(phrases))],
 			ReplyParameters: &models.ReplyParameters{MessageID: message.ID},
 		})
 		return err
@@ -580,8 +580,7 @@ func extractVideoFrames(ctx context.Context, fileName, dirName string) ([]os.Dir
 		dirName+"/out%d.jpg",
 	)
 	if _, err := command.Output(); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && len(exit.Stderr) > 0 {
 			return nil, fmt.Errorf("failed to extract video frames: %w: %s", err, strings.TrimSpace(string(exit.Stderr)))
 		}
 		return nil, fmt.Errorf("failed to extract video frames: %w", err)

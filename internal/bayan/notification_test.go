@@ -24,8 +24,9 @@ func TestTemplateNotificationAndEvent(t *testing.T) {
 	b := bayanBot{store: store}
 	msg := &models.Message{ID: 42, Chat: models.Chat{ID: -1000000000123}, From: &models.User{ID: 7}}
 	hit := &storage.SimilarMessage{
-		Msg:    &storage.Message{ID: 11, ChatID: int(msg.Chat.ID)},
-		Result: match.Result{Kind: match.Related, Distance: 4},
+		Msg:      &storage.Message{ID: 11, ChatID: int(msg.Chat.ID)},
+		Kind:     match.Related,
+		Distance: 4,
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

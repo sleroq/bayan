@@ -199,11 +199,12 @@ func TestAutomaticPictureMatch(t *testing.T) {
 		{"later post", 43, 0, 0, nil, "", match.Duplicate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate := &storage.MessagePicture{ID: tc.id, Picture: match.Picture{
+			candidate := &storage.MessagePicture{
+				ID:    tc.id,
 				PHash: goimagehash.NewImageHash(base.PHash.GetHash()^tc.p, goimagehash.PHash),
 				DHash: goimagehash.NewImageHash(base.DHash.GetHash()^tc.d, goimagehash.DHash),
 				Bands: tc.bands,
-			}}
+			}
 			auto, compare := pictureResults(t, base, candidate)
 			if auto.Kind != tc.automatic || compare.Kind != tc.comparison {
 				t.Fatalf("automatic: %+v, compare: %+v, want %q and %q", auto, compare, tc.automatic, tc.comparison)
