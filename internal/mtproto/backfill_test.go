@@ -108,6 +108,31 @@ func checkResumedHistory(t *testing.T, store *storage.Storage, rpc *historyRPC) 
 	}
 }
 
+func TestBackfillYieldsToForeground(t *testing.T) {
+	ctx := t.Context()
+	store, err := storage.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	seedHistory(t, store, -123, 1, 3)
+	if err := store.InitDeletionBackfill(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	rpc := &historyRPC{}
+	c := Client{api: tg.NewClient(rpc)}
+	if _, err := c.CheckDeleted(ctx, -123, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.backfillBatch(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	if len(rpc.requests) != 1 {
+		t.Fatalf("unexpected background lookup: %v", rpc.requests)
+	}
+}
+
 func TestBackfillDefersFailure(t *testing.T) {
 	for _, tc := range []struct {
 		failure string

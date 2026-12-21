@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/constant"
@@ -25,11 +24,12 @@ type Config struct {
 }
 
 type Client struct {
-	api        *tg.Client
-	channels   sync.Map // MTProto channel ID -> *tg.InputChannel for this bot session.
-	mu         sync.Mutex
-	foreground atomic.Int32
-	floodUntil time.Time
+	api            *tg.Client
+	channels       sync.Map // MTProto channel ID -> *tg.InputChannel for this bot session.
+	mu             sync.Mutex
+	foreground     int
+	lastForeground time.Time
+	floodUntil     time.Time
 }
 
 func (cfg Config) Run(ctx context.Context, token string, store *storage.Storage, logger *zap.Logger, run func(context.Context, *Client) error) error {
@@ -108,8 +108,15 @@ func (c *Client) inputChannel(ctx context.Context, id int64) (*tg.InputChannel, 
 // CheckDeleted only accepts explicit messageEmpty results. A failed or partial
 // lookup must not permanently invalidate a stored match.
 func (c *Client) CheckDeleted(ctx context.Context, chatID int64, ids []int) ([]int, error) {
-	c.foreground.Add(1)
-	defer c.foreground.Add(-1)
+	c.mu.Lock()
+	c.foreground++
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.foreground--
+		c.lastForeground = time.Now()
+		c.mu.Unlock()
+	}()
 	return c.checkDeleted(ctx, chatID, ids)
 }
 
