@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/gotd/td/constant"
 	"github.com/gotd/td/telegram"
@@ -21,7 +22,8 @@ type Config struct {
 }
 
 type Client struct {
-	api *tg.Client
+	api      *tg.Client
+	channels sync.Map // MTProto channel ID -> *tg.InputChannel for this bot session.
 }
 
 func (cfg Config) Run(ctx context.Context, token string, store *storage.Storage, logger *zap.Logger, run func(context.Context, *Client) error) error {
@@ -74,6 +76,29 @@ func registerDeletions(dispatcher tg.UpdateDispatcher, store *storage.Storage, l
 	})
 }
 
+// Telegram accepts a zero hash for channels.getChannels but can reject it
+// with CHANNEL_INVALID for channels.getMessages on private supergroups.
+func (c *Client) inputChannel(ctx context.Context, id int64) (*tg.InputChannel, error) {
+	if ch, ok := c.channels.Load(id); ok {
+		return ch.(*tg.InputChannel), nil
+	}
+	input := &tg.InputChannel{ChannelID: id}
+	chats, err := c.api.ChannelsGetChannels(ctx, []tg.InputChannelClass{input})
+	if err != nil {
+		return nil, err
+	}
+	for _, chat := range chats.GetChats() {
+		ch, ok := chat.(*tg.Channel)
+		if !ok || ch.ID != id || ch.Min || ch.AccessHash == 0 {
+			continue
+		}
+		input.AccessHash = ch.AccessHash
+		c.channels.Store(id, input)
+		return input, nil
+	}
+	return nil, fmt.Errorf("no full channel information for %d", id)
+}
+
 // CheckDeleted only accepts explicit messageEmpty results. A failed or partial
 // lookup must not permanently invalidate a stored match.
 func (c *Client) CheckDeleted(ctx context.Context, chatID int64, ids []int) ([]int, error) {
@@ -86,11 +111,11 @@ func (c *Client) CheckDeleted(ctx context.Context, chatID int64, ids []int) ([]i
 	var result tg.MessagesMessagesClass
 	var err error
 	if peer.IsChannel() {
-		// Bots can use a zero access hash without a local peer cache.
-		req := &tg.ChannelsGetMessagesRequest{
-			Channel: &tg.InputChannel{ChannelID: peer.ToPlain()},
-			ID:      input,
+		channel, resolveErr := c.inputChannel(ctx, peer.ToPlain())
+		if resolveErr != nil {
+			return nil, resolveErr
 		}
+		req := &tg.ChannelsGetMessagesRequest{Channel: channel, ID: input}
 		result, err = c.api.ChannelsGetMessages(ctx, req)
 	} else {
 		result, err = c.api.MessagesGetMessages(ctx, input)
@@ -99,6 +124,10 @@ func (c *Client) CheckDeleted(ctx context.Context, chatID int64, ids []int) ([]i
 		return nil, err
 	}
 
+	return deletedIDs(result, ids)
+}
+
+func deletedIDs(result tg.MessagesMessagesClass, ids []int) ([]int, error) {
 	messages, ok := result.AsModified()
 	if !ok {
 		return nil, errors.New("no messages returned by Telegram")

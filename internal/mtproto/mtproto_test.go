@@ -55,13 +55,25 @@ func TestDeletionUpdates(t *testing.T) {
 }
 
 type messageRPC struct {
-	t        *testing.T
-	messages []tg.MessageClass
+	t           *testing.T
+	messages    []tg.MessageClass
+	resolutions int
 }
 
 func (rpc *messageRPC) Invoke(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+	if lookup, ok := input.(*tg.ChannelsGetChannelsRequest); ok {
+		rpc.resolutions++
+		id := lookup.ID[0].(*tg.InputChannel).ChannelID
+		channel := &tg.Channel{ID: id, AccessHash: 456}
+		output.(*tg.MessagesChatsBox).Chats = &tg.MessagesChats{Chats: []tg.ChatClass{channel}}
+		return nil
+	}
 	req := input.(*tg.ChannelsGetMessagesRequest)
-	if req.Channel.(*tg.InputChannel).ChannelID != 123 || len(req.ID) != 2 || req.ID[0].(*tg.InputMessageID).ID != 7 || req.ID[1].(*tg.InputMessageID).ID != 8 {
+	ch := req.Channel.(*tg.InputChannel)
+	if ch.ChannelID != 123 || ch.AccessHash != 456 {
+		rpc.t.Fatal("missing resolved channel")
+	}
+	if len(req.ID) != 2 || req.ID[0].(*tg.InputMessageID).ID != 7 || req.ID[1].(*tg.InputMessageID).ID != 8 {
 		rpc.t.Fatalf("unexpected request: %v", req)
 	}
 	output.(*tg.MessagesMessagesBox).Messages = &tg.MessagesChannelMessages{Messages: rpc.messages}
@@ -79,5 +91,8 @@ func TestCheckDeleted(t *testing.T) {
 	rpc.messages = rpc.messages[:1]
 	if deleted, err := client.CheckDeleted(t.Context(), -1000000000123, ids); err == nil || len(deleted) != 0 {
 		t.Fatalf("partial lookup: deleted=%v err=%v", deleted, err)
+	}
+	if rpc.resolutions != 1 {
+		t.Fatalf("resolved channel %d times, want once", rpc.resolutions)
 	}
 }
