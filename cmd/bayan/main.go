@@ -107,10 +107,17 @@ func (config environment) runBot(ctx context.Context, store *storage.Storage, lo
 		APIHash:     config.TelegramAPIHash,
 		SessionPath: config.DBPath + ".session",
 	}
-	return client.Run(ctx, config.TelegramToken, store, logger, func(ctx context.Context, api *mtproto.Client) error {
+	runWithMTProto := func(ctx context.Context, api *mtproto.Client) error {
 		botConfig.CheckDeleted = api.CheckDeleted
-		return bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
-	})
+		workerCtx, stop := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		wg.Go(func() { api.BackfillDeletions(workerCtx, store, tel, logger) })
+		err := bayan.Run(ctx, config.TelegramToken, store, logger, botConfig)
+		stop()
+		wg.Wait()
+		return err
+	}
+	return client.Run(ctx, config.TelegramToken, store, logger, runWithMTProto)
 }
 
 func updateDBMetrics(ctx context.Context, store *storage.Storage, tel *telemetry.Telemetry, logger *zap.Logger) {

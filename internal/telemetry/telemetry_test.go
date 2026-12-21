@@ -27,6 +27,8 @@ func record(m *Telemetry) {
 	m.IncOCRResult("ok")
 	m.IncAlbumFlush("ok")
 	m.SetDBMetrics(1, 2, 3, 4, 5, 6)
+	m.SetDeletionBackfill(10, 6, 2)
+	m.IncDeletionError()
 }
 
 func TestNop(t *testing.T) {
@@ -117,6 +119,10 @@ func TestHTTP(t *testing.T) {
 		`bayan_db_events{kind="duplicate"} 4`,
 		`bayan_db_events{kind="related"} 5`,
 		`bayan_db_size_bytes 6`,
+		`bayan_deletion_backfill_messages{state="total"} 10`,
+		`bayan_deletion_backfill_messages{state="processed"} 6`,
+		`bayan_deletion_backfill_messages{state="deleted"} 2`,
+		`bayan_deletion_backfill_errors_total 1`,
 	} {
 		if !strings.Contains(body, "\n"+want) {
 			t.Errorf("missing metric %s", want)

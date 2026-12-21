@@ -38,6 +38,8 @@ type Telemetry struct {
 	stages                                  *prometheus.HistogramVec
 	ocrInFlight, dbSize                     prometheus.Gauge
 	messages, events                        *prometheus.GaugeVec
+	deletionBackfill                        *prometheus.GaugeVec
+	deletionErrors                          prometheus.Counter
 }
 
 func NewNop() *Telemetry { return &Telemetry{} }
@@ -168,10 +170,33 @@ func (t *Telemetry) registry() *prometheus.Registry {
 	t.messages = prometheus.NewGaugeVec(messages, []string{"media_type", "format"})
 	t.events = prometheus.NewGaugeVec(events, []string{"kind"})
 	t.dbSize = prometheus.NewGauge(prometheus.GaugeOpts{Name: "bayan_db_size_bytes", Help: "Database size in bytes."})
+	backfill := prometheus.GaugeOpts{
+		Name: "bayan_deletion_backfill_messages", Help: "Persistent progress of the historical message check.",
+	}
+	t.deletionBackfill = prometheus.NewGaugeVec(backfill, []string{"state"})
+	t.deletionErrors = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "bayan_deletion_backfill_errors_total", Help: "Failed attempts to check historical messages.",
+	})
 	reg := prometheus.NewRegistry()
+	reg.MustRegister(t.deletionBackfill, t.deletionErrors)
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		t.updates, t.detections, t.stages, t.ocrInFlight, t.ocrResults, t.albums, t.messages, t.events, t.dbSize)
 	return reg
+}
+
+func (t *Telemetry) SetDeletionBackfill(total, processed, removed int64) {
+	if t == nil || t.deletionBackfill == nil {
+		return
+	}
+	t.deletionBackfill.WithLabelValues("total").Set(float64(total))
+	t.deletionBackfill.WithLabelValues("processed").Set(float64(processed))
+	t.deletionBackfill.WithLabelValues("deleted").Set(float64(removed))
+}
+
+func (t *Telemetry) IncDeletionError() {
+	if t != nil && t.deletionErrors != nil {
+		t.deletionErrors.Inc()
+	}
 }
 
 func (t *Telemetry) IncUpdate(updateType, outcome string) {
